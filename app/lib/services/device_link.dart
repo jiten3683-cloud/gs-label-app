@@ -67,6 +67,8 @@ class DeviceLink extends ChangeNotifier {
         'min':   double.tryParse(s['auto_min_wt'] ?? '') ?? 0.05,
         'sn':    await db.serialCounter(),
         'force': force ? 1 : 0,
+        // Printer type, so button/boot/test prints use the right language.
+        'pt':    s['printer_type'] == 'lmp' ? 'lmp' : 'tspl',
       });
       if (force) await db.setSetting('serial_reset_pending', '0');
     } catch (_) {

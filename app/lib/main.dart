@@ -26,10 +26,15 @@ void main() async {
   ]);
   await theme.load(db);
   unawaited(db.ensureBuiltinTemplates());
-  // Migrate default print direction from 0 → 1 (180°) for existing installs
-  final storedDir = await db.getSetting('print_direction', def: '');
-  if (storedDir.isEmpty || storedDir == '0') {
-    await db.setSetting('print_direction', '1');
+  // Migrate default print direction from 0 → 1 (180°) for existing installs —
+  // ONCE. It used to run on every start, so a user's "Normal" choice was
+  // flipped back to Rotated 180° each time the app was reopened.
+  if (await db.getSetting('dir_migrated', def: '') != '1') {
+    final storedDir = await db.getSetting('print_direction', def: '');
+    if (storedDir.isEmpty || storedDir == '0') {
+      await db.setSetting('print_direction', '1');
+    }
+    await db.setSetting('dir_migrated', '1');
   }
 
   final ble  = BleService();

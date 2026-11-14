@@ -31,11 +31,14 @@
 #include <BLE2902.h>
 #include <Preferences.h>    // NVS persistent storage for offline template
 #include <qrcode.h>         // esp_qrcode: draws QRs holding Tab/Enter as bitmaps
+#include <vector>
+#include <algorithm>
 
 // ── Pin map ──────────────────────────────────────────────────────────────────
 #define SCALE_RX_PIN   16    // UART1 RX  ← scale (via MAX3232) — GPIO16
 // Printer TX = GPIO1 (UART0 / Serial) — same as original hardware
 
+// Same pins for TSC and LMP printers (the LMP board is wired like the TSC one):
 #define PRINT_BTN_PIN  13    // Active-LOW print button (INPUT_PULLUP)
 #define LED_PIN        12    // BT status LED — HIGH=on, LOW=off (original JBCTAG BT_LED pin)
 #define PRINT_LED_PIN  14    // Print activity LED (original JBCTAG Pirtn_LED pin)
@@ -68,6 +71,12 @@ String bleBuffer = "";
 // This keeps the BLE task unblocked while Serial sends TSPL at 9600 baud.
 volatile bool cmdReady  = false;
 String        cmdBuffer = "";
+
+// Printer language: false = TSPL label printer (TSC/Gainscha), true = LMP
+// thermal printer (ESC/POS text, as in JEW_LMP2_PRINT). Set by the app's
+// "Printer Type" setting (job label 'pt' and "sync" 'pt'), kept in NVS "ptype"
+// so boot/test/feed and old stored jobs use the right language.
+bool lmpMode = false;
 
 // Last complete print-job JSON — used by button to reprint
 String lastPrintJson = "";
@@ -297,10 +306,172 @@ static inline uint8_t reverseByte(uint8_t b) {
 }
 
 // ============================================================================
+//  LMP thermal printer (ESC/POS) — ported from JEW_LMP2_PRINT_new_2_2inch.ino
+//  Text uses the printer's own font (12x24, ESC ! double height / width),
+//  placed at each element's x/y; see executeLmpJob.
+// ============================================================================
+
+static inline void lmpByte(uint8_t b) { Serial.write(b); }
+static void lmpFont(uint8_t m)  { lmpByte(0x1B); lmpByte(0x21); lmpByte(m); }  // ESC ! m
+static void lmpAlign(uint8_t a) { lmpByte(0x1B); lmpByte(0x61); lmpByte(a); }  // ESC a n
+// LMP label command: feeds to the start of the next label (as in JEW_LMP2_PRINT).
+static const uint8_t LMP_FEED = 0x0E;
+static void lmpEnd() { lmpFont(0); lmpAlign(0); lmpByte(LMP_FEED); Serial.flush(); }
+
+static void lmpBarcode(const String& d, int h) {
+  if (d.isEmpty()) return;
+  lmpByte(0x1D); lmpByte(0x68); lmpByte((uint8_t)constrain(h, 24, 200));  // GS h  height
+  lmpByte(0x1D); lmpByte(0x77); lmpByte(2);                               // GS w  module 2
+  lmpByte(0x1D); lmpByte(0x48); lmpByte(2);                               // GS H  HRI below
+  String b = "{B" + d.substring(0, 60);
+  lmpByte(0x1D); lmpByte(0x6B); lmpByte(73); lmpByte((uint8_t)b.length()); // GS k CODE128
+  Serial.print(b);
+}
+
+static void lmpQR(String d, int cell, const String& ecc) {
+  if (d.isEmpty()) return;
+  d.replace("\r\n", "\r"); d.replace("\n", "\r");
+  const uint8_t e = ecc == "L" ? 48 : ecc == "Q" ? 50 : ecc == "H" ? 51 : 49;
+  const uint8_t f165[] = {0x1D,0x28,0x6B,4,0,0x31,0x41,0x32,0};                  // model 2
+  const uint8_t f167[] = {0x1D,0x28,0x6B,3,0,0x31,0x43,(uint8_t)constrain(cell,1,16)};
+  const uint8_t f169[] = {0x1D,0x28,0x6B,3,0,0x31,0x45,e};
+  Serial.write(f165, sizeof(f165)); Serial.write(f167, sizeof(f167)); Serial.write(f169, sizeof(f169));
+  const uint16_t n = d.length() + 3;
+  const uint8_t f180[] = {0x1D,0x28,0x6B,(uint8_t)(n & 0xFF),(uint8_t)(n >> 8),0x31,0x50,0x30};
+  Serial.write(f180, sizeof(f180)); Serial.print(d);                              // store
+  const uint8_t f181[] = {0x1D,0x28,0x6B,3,0,0x31,0x51,0x30};
+  Serial.write(f181, sizeof(f181));                                               // print
+}
+
+struct LmpItem { int y, x, w, h; uint8_t mode; uint8_t kind; String s; int size; String ecc; };
+
+// Printable width of the LMP head: 2 inch = 384 dots at 203 dpi.
+static const int LMP_HEAD_DOTS = 384;
+
+// QR side in modules for byte data at ECC M (version 1-10), for paper tracking.
+static int lmpQrModules(int len) {
+  static const int cap[] = {14, 26, 42, 62, 84, 106, 122, 152, 180, 213};
+  for (int v = 0; v < 10; v++) if (len <= cap[v]) return 17 + 4 * (v + 1);
+  return 17 + 4 * 15;
+}
+
+// Feed paper by n dots (ESC J, max 255 per command).
+static void lmpFeedDots(int n) {
+  while (n > 0) { int k = min(n, 255); lmpByte(0x1B); lmpByte(0x4A); lmpByte((uint8_t)k); n -= k; }
+}
+
+// The label is laid out by position: the paper is fed down to each row's y
+// (ESC J), every item is placed at its x (ESC $), each text row advances by
+// exactly its height (ESC 3), and the label ends with 0x0E, the LMP's
+// feed-to-next-label command, so the up/down position of every element is
+// kept and items below the label height are dropped. Rotated 180 (dir 1) mirrors y and prints in upside-down mode.
+void executeLmpJob(JsonDocument& doc) {
+  JsonObject label = doc["label"];
+  const int wDots  = (int)(label["w"] | 50) * 8;
+  const int hDots  = (int)(label["h"] | 25) * 8;
+  const uint8_t dir = label["dir"] | 0;
+  const int lineW  = min(wDots, LMP_HEAD_DOTS);
+  uint16_t copies  = doc["copies"] | 1;
+  if (copies < 1) copies = 1;
+
+  std::vector<LmpItem> items;
+  for (JsonObject e : doc["elements"].as<JsonArray>()) {
+    String type = e["type"] | "";
+    if (type == "logo" && (e["qr"] | 0)) type = "qr";   // QR the app sent as a bitmap
+    LmpItem it; it.x = e["x"] | 0; it.y = e["y"] | 0; it.w = 0; it.h = 24;
+    it.mode = 0; it.size = 4;
+    if (it.x < 0 || it.y < 0 || it.x >= wDots || it.y >= hDots) continue;
+    if (type == "text") {
+      int f = String(e["font"] | "3").toInt(); if (f < 1 || f > 8) f = 3;
+      const int ys = e["ys"] | 1, xs = e["xs"] | 1;
+      const int ch = kFontH[f] * ys, cw = kFontW[f] * xs;
+      if (ch >= 40) it.mode |= 0x10;     // double height (font A 12x24 -> 12x48)
+      if (cw >= 22) it.mode |= 0x20;     // double width
+      it.kind = 0; it.s = e["text"] | "";
+      it.h = (it.mode & 0x10) ? 48 : 24;
+      // Fit the line on the head: the printer would wrap it otherwise.
+      const int cwd = (it.mode & 0x20) ? 24 : 12;
+      const int fit = max(0, (lineW - it.x) / cwd);
+      if ((int)it.s.length() > fit) it.s = it.s.substring(0, fit);
+      it.w = it.s.length() * cwd;
+    } else if (type == "bar") {
+      it.kind = 1; it.s = e["data"] | "";
+      it.h = constrain((int)(e["height"] | 60), 24, 200) + 30;   // bars + text below
+      it.w = (11 * ((int)it.s.length() + 2) + 13) * 2;
+    } else if (type == "qr") {
+      it.kind = 2; it.s = e["data"] | ""; it.ecc = String(e["ecc"] | "M");
+      it.size = constrain((int)(e["size"] | 4), 1, 16);
+      it.h = it.w = lmpQrModules(it.s.length()) * it.size;
+    } else continue;                      // logo / box: not printable on the LMP
+    if (dir == 1) it.y = max(0, hDots - it.y - it.h);   // 180: bottom row prints first
+    items.push_back(it);
+  }
+  std::stable_sort(items.begin(), items.end(), [](const LmpItem& a, const LmpItem& b) {
+    return a.y != b.y ? a.y < b.y : a.x < b.x;
+  });
+
+  auto setX = [](int x) { lmpByte(0x1B); lmpByte(0x24); lmpByte(x & 0xFF); lmpByte(x >> 8); };
+
+  for (uint16_t c = 0; c < copies; c++) {
+    lmpAlign(0);
+    lmpByte(0x1B); lmpByte(0x7B); lmpByte(dir == 1 ? 1 : 0);   // ESC { upside-down
+    int cur = 0;                                               // dots fed so far
+    size_t i = 0;
+    while (i < items.size()) {
+      const LmpItem& first = items[i];
+      if (first.y > cur) { lmpFeedDots(first.y - cur); cur = first.y; }
+      if (first.kind == 1) {
+        lmpFont(0); setX(first.x); lmpBarcode(first.s, first.h - 30);
+        cur += first.h; i++; continue;
+      }
+      if (first.kind == 2) {
+        lmpFont(0); setX(first.x); lmpQR(first.s, first.size, first.ecc);
+        cur += first.h; i++; continue;
+      }
+      // Text row: every text item starting within half this row's height.
+      size_t j = i; int rowH = 0;
+      while (j < items.size() && items[j].kind == 0 &&
+             items[j].y < first.y + max(8, first.h / 2)) { rowH = max(rowH, items[j].h); j++; }
+      lmpByte(0x1B); lmpByte(0x33); lmpByte((uint8_t)rowH);   // ESC 3: line = row height
+      for (size_t k = i; k < j; k++) {
+        lmpFont(items[k].mode);
+        setX(items[k].x);
+        Serial.print(items[k].s);
+      }
+      lmpByte(0x0A);
+      cur += rowH;
+      i = j;
+    }
+    lmpByte(0x1B); lmpByte(0x7B); lmpByte(0);   // upside-down off
+    lmpByte(0x1B); lmpByte(0x32);               // ESC 2: default line spacing
+    lmpFont(0); lmpAlign(0);
+    // 0x0E: the LMP feeds to the start of the next label (gap sensor),
+    // exactly as JEW_LMP2_PRINT ends every slip.
+    lmpByte(LMP_FEED);
+    Serial.flush();
+  }
+  notifyStatus("ok", "printed");
+}
+
+void lmpTestPrint(const char* l2) {
+  lmpAlign(1);
+  lmpFont(0x30); Serial.print("GS-LABEL TEST\r\n");
+  lmpFont(0);    Serial.print(l2); Serial.print("\r\n");
+  lmpEnd();
+}
+
+void setPrinterType(const char* pt) {
+  bool m = !strcmp(pt, "lmp");
+  if (m != lmpMode) { lmpMode = m; prefs.putBool("ptype", lmpMode); }
+}
+
+// ============================================================================
 //  Print job executor
 // ============================================================================
 void executePrintJob(JsonDocument& doc) {
   JsonObject label  = doc["label"];
+  // Jobs without 'pt' (old app, old stored job) follow the saved printer type.
+  if (!strcmp(label["pt"] | (lmpMode ? "lmp" : "tspl"), "lmp")) { executeLmpJob(doc); return; }
   uint16_t w        = label["w"]        | 50;
   uint16_t h        = label["h"]        | 25;
   uint8_t  gap      = label["gap"]      | 3;
@@ -559,6 +730,7 @@ void handleCommand(const String& payload) {
     // Button/auto prints must net off the same tare the app just printed with,
     // including one typed into the app by hand.
     if (doc.containsKey("tr")) tareGrams = doc["tr"] | 0.0f;
+    if (doc["label"]["pt"].is<const char*>()) setPrinterType(doc["label"]["pt"]);
     disarmAutoPrint();
     lastPrintJson = payload;   // save in RAM for immediate button reprint
     savePrintJobToNvs(payload); // persist to NVS for power-cycle survival
@@ -567,6 +739,7 @@ void handleCommand(const String& payload) {
   } else if (cmd == "sync") {
     // Sent by the app on every connect and whenever Settings are saved.
     setClock(doc);
+    if (doc["pt"].is<const char*>()) setPrinterType(doc["pt"]);
     if (doc.containsKey("auto")) {
       autoOn = (doc["auto"] | 0) != 0;
       prefs.putBool("auto", autoOn);
@@ -602,13 +775,13 @@ void handleCommand(const String& payload) {
     notifyStatus("ok", "zeroed");
 
   } else if (cmd == "feed") {
-    Serial.print("FORMFEED\r\n");
+    if (lmpMode) lmpByte(LMP_FEED); else Serial.print("FORMFEED\r\n");
     notifyStatus("ok", "feed");
 
   } else if (cmd == "test_print") {
     // Orientation test print — dir 0 or 1
     uint8_t dir = doc["dir"] | 0;
-    _sendOrientationTest(dir);
+    if (lmpMode) lmpTestPrint("LMP PRINTER OK"); else _sendOrientationTest(dir);
     notifyStatus("ok", "test-print");
 
   } else if (cmd == "raw") {
@@ -634,6 +807,7 @@ void handleCommand(const String& payload) {
 //  Fires on boot AND when button pressed with no prior app job.
 // ============================================================================
 void sendTestPrint() {
+  if (lmpMode) { lmpTestPrint("BLE FIRMWARE OK"); return; }
   Serial.print("DENSITY 9\r\n");
   // Print on the media the gap sensor is calibrated for (if known), so the test
   // label doesn't knock the printer out of step with the loaded roll.
@@ -1130,6 +1304,10 @@ void setup() {
   digitalWrite(LED_PIN,       LOW);   // off at boot
   digitalWrite(PRINT_LED_PIN, LOW);   // off at boot
 
+  // Printer type (TSC or LMP) saved by the app — decides the boot test print.
+  prefs.begin("gslbl", false);
+  lmpMode = prefs.getBool("ptype", false);
+
   // UART0 / Serial = printer at 9600 baud (GPIO1 TX → MAX3232 → TSC printer)
   // Same as original JBCTAG firmware.  Debug text also flows here; printer
   // ignores non-TSPL lines.
@@ -1174,8 +1352,7 @@ void setup() {
 
   BLEDevice::startAdvertising();
 
-  // Open NVS namespace — load persisted print job if any
-  prefs.begin("gslbl", false);
+  // NVS namespace opened at the top of setup() — load persisted print job if any
   String storedJob = prefs.getString("lastJob", "");
   if (storedJob.length() > 10) {
     lastPrintJson = storedJob;  // restore last template into RAM on boot

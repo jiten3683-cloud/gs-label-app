@@ -5,7 +5,9 @@ import 'package:provider/provider.dart';
 import '../services/ble_service.dart';
 import '../services/db_service.dart';
 import '../services/device_link.dart';
+import '../services/license_service.dart';
 import '../services/theme_service.dart';
+import 'license_settings_page.dart';
 import 'products_page.dart';
 
 class SettingsPage extends StatefulWidget {
@@ -32,6 +34,7 @@ class _SettingsPageState extends State<SettingsPage> {
   String _defaultUnit     = 'g';
   int    _printDirection  = 1;   // 0 = Normal, 1 = Rotated 180°
   int    _printerDpi      = 203; // 203 or 300 dots per inch
+  String _printerType     = 'tspl'; // 'tspl' (TSC/Gainscha label) or 'lmp' (ESC/POS thermal)
   bool   _extraZero       = false; // pad one extra trailing zero on weights
   bool   _autoPrint       = false; // ESP32 prints by itself on stable weight
   final _autoMinCtrl      = TextEditingController(text: '0.050');
@@ -74,6 +77,7 @@ class _SettingsPageState extends State<SettingsPage> {
     _defaultUnit           = s['default_unit']     ?? 'g';
     _printDirection        = int.tryParse(s['print_direction'] ?? '1') ?? 1;
     _printerDpi            = int.tryParse(s['printer_dpi'] ?? '203') == 300 ? 300 : 203;
+    _printerType           = s['printer_type'] == 'lmp' ? 'lmp' : 'tspl';
     _extraZero             = (s['weight_extra_zero'] ?? '0') == '1';
     _autoPrint             = (s['auto_print'] ?? '0') == '1';
     _autoMinCtrl.text      = s['auto_min_wt'] ?? '0.050';
@@ -136,6 +140,7 @@ class _SettingsPageState extends State<SettingsPage> {
       'default_unit':    _defaultUnit,
       'print_direction': _printDirection.toString(),
       'printer_dpi':     _printerDpi.toString(),
+      'printer_type':    _printerType,
       'weight_extra_zero': _extraZero ? '1' : '0',
       'auto_print':  _autoPrint ? '1' : '0',
       'auto_min_wt': ((double.tryParse(_autoMinCtrl.text) ?? 0) > 0
@@ -269,6 +274,24 @@ class _SettingsPageState extends State<SettingsPage> {
                     DropdownMenuItem(value: 300, child: Text('300 dpi')),
                   ],
                   onChanged: (v) => setState(() => _printerDpi = v ?? 203),
+                ),
+                const SizedBox(height: 12),
+                DropdownButtonFormField<String>(
+                  value: _printerType,
+                  isExpanded: true,
+                  decoration: const InputDecoration(
+                      labelText: 'Printer Type',
+                      prefixIcon: Icon(Icons.print_outlined),
+                      border: OutlineInputBorder(),
+                      helperMaxLines: 3,
+                      helperText: 'Label printer (TSC/Gainscha, TSPL) or LMP thermal '
+                          'printer (ESC/POS text, 2"). LMP prints text lines top to '
+                          'bottom; logos are skipped.'),
+                  items: const [
+                    DropdownMenuItem(value: 'tspl', child: Text('Label printer (TSPL)')),
+                    DropdownMenuItem(value: 'lmp',  child: Text('LMP thermal (ESC/POS)')),
+                  ],
+                  onChanged: (v) => setState(() => _printerType = v ?? 'tspl'),
                 ),
               ]),
               const SizedBox(height: 16),
@@ -429,6 +452,20 @@ class _SettingsPageState extends State<SettingsPage> {
                 ),
               ]),
               const SizedBox(height: 16),
+
+              // ── License ─────────────────────────────────────────────────────
+              Card(child: ListTile(
+                leading: const Icon(Icons.verified_user),
+                title: const Text('License'),
+                subtitle: Text(context.read<LicenseService>().isActivated
+                    ? 'Activated — view key, Device ID, validity, change license'
+                    : 'Trial — activate or view Device ID'),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => Navigator.push(context,
+                    MaterialPageRoute(builder: (_) => const LicenseSettingsPage()))
+                    .then((_) { if (mounted) setState(() {}); }),
+              )),
+              const SizedBox(height: 8),
 
               // ── Product Master ──────────────────────────────────────────────
               Card(child: ListTile(

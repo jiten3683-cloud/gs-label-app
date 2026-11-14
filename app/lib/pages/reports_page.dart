@@ -748,6 +748,7 @@ class _LabelPreviewSheetState extends State<_LabelPreviewSheet> {
           'darkness': int.tryParse(darkStr) ?? 8,
           'dir':      int.tryParse(dirStr)  ?? 0,
           'dpi': int.tryParse(await db.getSetting('printer_dpi', def: '203')) ?? 203,
+          'pt': await db.getSetting('printer_type', def: 'tspl'),
         },
         'copies': row['copies'] as int? ?? 1,
         'elements': elements,

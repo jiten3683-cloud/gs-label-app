@@ -376,6 +376,16 @@ class LicenseService {
     }
   }
 
+  /// Licence expiry from the server ('' if never received) — for Settings.
+  Future<String> expiryDate() async {
+    try { return await _storage.read(key: _kExpiry) ?? ''; } catch (_) { return ''; }
+  }
+
+  /// When this device was activated (ISO time, '' if not activated).
+  Future<String> activatedOn() async {
+    try { return await _storage.read(key: _kLicenseTs) ?? ''; } catch (_) { return ''; }
+  }
+
   Future<void> deactivate() async {
     _activated = false;
     await _storage.write(key: _kActivated, value: 'false');
