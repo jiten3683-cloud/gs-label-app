@@ -36,6 +36,7 @@ class _SettingsPageState extends State<SettingsPage> {
   int    _printerDpi      = 203; // 203 or 300 dots per inch
   String _printerType     = 'tspl'; // 'tspl' (TSC/Gainscha label) or 'lmp' (ESC/POS thermal)
   bool   _extraZero       = false; // pad one extra trailing zero on weights
+  bool   _alignUnits      = true;  // right-align weights so units line up
   bool   _autoPrint       = false; // ESP32 prints by itself on stable weight
   final _autoMinCtrl      = TextEditingController(text: '0.050');
   bool   _loading         = true;
@@ -79,6 +80,7 @@ class _SettingsPageState extends State<SettingsPage> {
     _printerDpi            = int.tryParse(s['printer_dpi'] ?? '203') == 300 ? 300 : 203;
     _printerType           = s['printer_type'] == 'lmp' ? 'lmp' : 'tspl';
     _extraZero             = (s['weight_extra_zero'] ?? '0') == '1';
+    _alignUnits            = (s['weight_align_units'] ?? '1') == '1';
     _autoPrint             = (s['auto_print'] ?? '0') == '1';
     _autoMinCtrl.text      = s['auto_min_wt'] ?? '0.050';
     if (!_units.contains(_defaultUnit)) _defaultUnit = 'g';
@@ -142,6 +144,7 @@ class _SettingsPageState extends State<SettingsPage> {
       'printer_dpi':     _printerDpi.toString(),
       'printer_type':    _printerType,
       'weight_extra_zero': _extraZero ? '1' : '0',
+      'weight_align_units': _alignUnits ? '1' : '0',
       'auto_print':  _autoPrint ? '1' : '0',
       'auto_min_wt': ((double.tryParse(_autoMinCtrl.text) ?? 0) > 0
           ? _autoMinCtrl.text.trim() : '0.050'),
@@ -229,6 +232,16 @@ class _SettingsPageState extends State<SettingsPage> {
                   subtitle: Text(_extraZero
                       ? 'On — a 200.20 reading prints as 200.200'
                       : 'Off — weight prints exactly as the scale sends it'),
+                ),
+                SwitchListTile(
+                  value: _alignUnits,
+                  onChanged: (v) => setState(() => _alignUnits = v),
+                  contentPadding: EdgeInsets.zero,
+                  secondary: const Icon(Icons.format_align_right),
+                  title: const Text('Align Weight Units'),
+                  subtitle: Text(_alignUnits
+                      ? 'On — "g" sits in the same column on every weight line'
+                      : 'Off — each weight is printed at its own length'),
                 ),
                 const SizedBox(height: 12),
                 Row(children: [

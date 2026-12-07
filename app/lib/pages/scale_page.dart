@@ -119,9 +119,13 @@ class _ScalePageState extends State<ScalePage> {
   // Pads one extra trailing zero onto every weight (200.20 -> 200.200). Purely
   // cosmetic — it widens the printed precision, it never changes the value.
   bool   _extraZero       = false;
+  bool   _alignUnits      = true;
   int?   _templateId;
   String _productCategory = '';
   String _productCode     = '';
+  // Product option "Stone weight = Tare": the tare is the stone, and the rate
+  // is charged on it (stone price) instead of on the net metal.
+  bool   _rateOnTare      = false;
   List<Map<String, dynamic>> _templates = [];
   int    _queueCount      = 0;
   int    _printDirection  = 0;
@@ -192,6 +196,7 @@ class _ScalePageState extends State<ScalePage> {
       final unit    = s['default_unit'] ?? 'g';
       _unit         = _unitOptions.contains(unit) ? unit : 'g';
       _extraZero    = (s['weight_extra_zero'] ?? '0') == '1';
+      _alignUnits   = (s['weight_align_units'] ?? '1') == '1';
       _printDirection  = int.tryParse(s['print_direction']    ?? '1') ?? 1;
       _topMarginMm     = int.tryParse(s['print_top_margin_mm']  ?? '1') ?? 1;
       _leftMarginMm    = int.tryParse(s['print_left_margin_mm'] ?? '0') ?? 0;
@@ -243,7 +248,10 @@ class _ScalePageState extends State<ScalePage> {
       _manualMode
           ? (_resolvedGross - _resolvedTare).clamp(0, double.infinity)
           : (_resolvedGross - _appTareG).clamp(0, double.infinity);
-  double get _stoneG   => (double.tryParse(_stoneCtrl.text) ?? 0).clamp(0, double.infinity);
+  // With "Stone = Tare" the stone is already netted off as tare, so it is
+  // not deducted a second time.
+  double get _stoneG   => _rateOnTare
+      ? 0 : (double.tryParse(_stoneCtrl.text) ?? 0).clamp(0, double.infinity);
   double get _metalNet => (_resolvedNet  - _stoneG).clamp(0, double.infinity);
 
   // Source precision for each weight — drives how many decimals get printed so
@@ -266,7 +274,12 @@ class _ScalePageState extends State<ScalePage> {
   int get _metalDecimals => _netDecimals > _stoneDecimals ? _netDecimals : _stoneDecimals;
   double get _rate     => double.tryParse(_rateCtrl.text)   ?? 0;
   double get _making   => double.tryParse(_makingCtrl.text) ?? 0;
-  double get _amount   => _metalNet * _rate * (1 + _making / 100);
+  // Normal: metal net × rate + making %. Stone = Tare: stone (tare) × rate.
+  // Must match fillLiveJob() in the firmware (job flag 'rt').
+  double get _amount   => _rateOnTare
+      ? _resolvedTare * _rate
+      : _metalNet * _rate * (1 + _making / 100);
+  double get _makingAmt => _rateOnTare ? 0 : _metalNet * _rate * _making / 100;
 
   void _captureFromScale() {
     final ble = context.read<BleService>();
@@ -290,6 +303,7 @@ class _ScalePageState extends State<ScalePage> {
           _makingCtrl.text  = (p['making'] as num? ?? 0).toString();
           _productCategory  = p['category'] as String? ?? '';
           _productCode      = p['code']     as String? ?? '';
+          _rateOnTare       = (p['rate_on_tare'] as num? ?? 0) == 1;
           final tid = p['template_id'] as int?;
           if (tid != null && _templates.any((t) => t['id'] == tid)) _templateId = tid;
         });
@@ -306,7 +320,9 @@ class _ScalePageState extends State<ScalePage> {
       netStr:    _fmt(_resolvedNet,   _unit, srcDecimals: _netDecimals),
       grossStr:  _fmt(_resolvedGross, _unit, srcDecimals: _grossDecimals),
       tareStr:   _fmt(_resolvedTare,  _unit, srcDecimals: _tareDecimals),
-      stoneStr:  stoG > 0 ? _fmt(stoG, _unit, srcDecimals: _stoneDecimals) : '',
+      stoneStr:  _rateOnTare
+          ? _fmt(_resolvedTare, _unit, srcDecimals: _tareDecimals)
+          : stoG > 0 ? _fmt(stoG, _unit, srcDecimals: _stoneDecimals) : '',
       metalStr:  _fmt(metG, _unit, srcDecimals: _metalDecimals),
       serial:    serial,
       dateStr:   DateFormat('dd-MM-yyyy').format(now),
@@ -318,12 +334,13 @@ class _ScalePageState extends State<ScalePage> {
       code:           _productCode,
       rateStr:        _rate.toStringAsFixed(2),
       amountStr:      _amount.toStringAsFixed(2),
-      makingStr:      (_metalNet * _rate * _making / 100).toStringAsFixed(2),
+      makingStr:      _makingAmt.toStringAsFixed(2),
       shopName:       _shopName,
       companyName:    _companyName,
       companyAddress: _companyAddress,
       companyPhone:   _companyPhone,
       companyGst:     _companyGst,
+      alignUnits:     _alignUnits,
     );
   }
 
@@ -348,8 +365,8 @@ class _ScalePageState extends State<ScalePage> {
       final line = _expandDots(raw, wMm);
       elems.add({'type': 'text', 'x': 8 + leftDots, 'y': y, 'font': font,
           'xs': 1, 'ys': 1, 'rot': 0,
-          'text': _resolveCtx(line, ctx),
-          if (_liveTokens.hasMatch(line)) 'tpl': _resolveCtx(line, ctx, keepLive: true)});
+          'text': _resolveCtx(line, ctx.forText),
+          if (_liveTokens.hasMatch(line)) 'tpl': _resolveCtx(line, ctx.forText, keepLive: true)});
       y += step;
     }
     return elems;
@@ -519,6 +536,7 @@ class _ScalePageState extends State<ScalePage> {
       builder: (_) => _PrintPreview(
         templateName: tplRow['name'] as String? ?? '',
         wMm: wMm, hMm: hMm, elements: elements, ctx: ctx,
+        rateOnTare: _rateOnTare,
         onPrint: () { Navigator.pop(context); _print(); },
       ),
     );
@@ -572,6 +590,11 @@ class _ScalePageState extends State<ScalePage> {
       // Extra-zero padding travels with the job so a physical-button reprint on
       // the ESP32 formats the live weight the same way the app just did.
       'xz': _extraZero ? 1 : 0,
+      // Align weight units: the ESP32 right-aligns live weights to one width.
+      // 'ss' is the padded stone text already inside the 'tpl's, so it can be
+      // re-padded if the live weight gets wider.
+      if (_alignUnits) 'al': 1,
+      if (_alignUnits && ctx.forText.stoneStr.isNotEmpty) 'ss': ctx.forText.stoneStr,
       // Everything the ESP32 needs to print this template again by itself
       // (physical button / auto print) with live values:
       //   sn    — serial format + number; the ESP32 continues the sequence
@@ -581,6 +604,8 @@ class _ScalePageState extends State<ScalePage> {
       'sn': {'v': serial, 'n': serialNo, 'p': prefix, 'w': padLen, 's': suffix},
       'wu': _unit == 'None' ? '' : _unit,
       'stone': _stoneG, 'rate': _rate, 'mk': _making,
+      //   rt    — rate on tare: tare is the stone, amount = tare × rate
+      if (_rateOnTare) 'rt': 1,
       'dt': {'d': ctx.dateStr, 't': ctx.timeStr},
       if (!_manualMode) 'tr': _appTareG,
       'elements': elements,
@@ -611,7 +636,7 @@ class _ScalePageState extends State<ScalePage> {
       'serial': serial, 'product': _productCtrl.text,
       'purity': _purityCtrl.text, 'hsn': _hsnCtrl.text,
       'gross_g': _resolvedGross, 'tare_g': _resolvedTare, 'net_g': _resolvedNet,
-      'stone_g': _stoneG,
+      'stone_g': _rateOnTare ? _resolvedTare : _stoneG,
       'rate': _rate, 'making': _making, 'amount': _amount,
       'barcode': barcodeData, 'qr_data': qrData,
       'operator_name': _shopName,
@@ -1190,11 +1215,13 @@ class _PrintPreview extends StatelessWidget {
   final int wMm, hMm;
   final List<Map<String, dynamic>> elements;
   final LabelContext ctx;
+  final bool rateOnTare;
   final VoidCallback onPrint;
 
   const _PrintPreview({
     required this.templateName, required this.wMm, required this.hMm,
     required this.elements, required this.ctx, required this.onPrint,
+    this.rateOnTare = false,
   });
 
   @override Widget build(BuildContext context) {
@@ -1250,8 +1277,9 @@ class _PrintPreview extends StatelessWidget {
               _summaryCard(context, 'Weight', [
                 _row(context, 'Net',   ctx.netStr,   Colors.green.shade700),
                 _row(context, 'Gross', ctx.grossStr, Colors.black87),
-                _row(context, 'Tare',  ctx.tareStr,  Colors.black87),
-                if (ctx.stoneStr.isNotEmpty)
+                _row(context, rateOnTare ? 'Tare (Stone)' : 'Tare',
+                    ctx.tareStr, Colors.black87),
+                if (ctx.stoneStr.isNotEmpty && !rateOnTare)
                   _row(context, 'Stone (deduction)', ctx.stoneStr, Colors.deepOrange),
                 if (ctx.metalStr.isNotEmpty)
                   _row(context, 'Metal Net', ctx.metalStr, Colors.green.shade700),
@@ -1266,7 +1294,11 @@ class _PrintPreview extends StatelessWidget {
               ],
               if (ctx.rateStr != '0.00') ...[
                 const SizedBox(height: 10),
-                _summaryCard(context, 'Pricing', [
+                _summaryCard(context, 'Pricing', rateOnTare ? [
+                  _row(context, 'Stone rate/g', '₹${ctx.rateStr}', Colors.black87),
+                  _row(context, 'Stone price', '₹${ctx.amountStr}',
+                      Theme.of(context).colorScheme.primary),
+                ] : [
                   _row(context, 'Rate/g', '₹${ctx.rateStr}', Colors.black87),
                   _row(context, 'Making', '₹${ctx.makingStr}', Colors.black87),
                   _row(context, 'TOTAL', '₹${ctx.amountStr}',
@@ -1366,6 +1398,7 @@ class _ProductPickerState extends State<_ProductPicker> {
                     return ListTile(
                       title: Text(p['name'] as String? ?? ''),
                       subtitle: Text('${p['purity'] ?? ''}  •  '
+                          '${(p['rate_on_tare'] as num? ?? 0) == 1 ? 'Stone ' : ''}'
                           '₹${(p['rate'] as num? ?? 0).toStringAsFixed(0)}/g'),
                       trailing: Text(p['code'] as String? ?? ''),
                       onTap: () { widget.onSelect(p); Navigator.pop(context); },

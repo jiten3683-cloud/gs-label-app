@@ -878,6 +878,14 @@ void fillLiveJob(JsonDocument& doc, LiveValues& lv) {
   float mk   = doc["mk"]   | 0.0f;
   lv.making = lv.metal * rate * mk / 100.0f;
   lv.amount = lv.metal * rate + lv.making;
+  // 'rt' (product option "Stone weight = Tare"): the tare is the stone and the
+  // rate is charged on it — amount = stone price. Mirrors _amount in the app.
+  if (doc["rt"] | 0) {
+    lv.stone  = lv.tare;
+    lv.metal  = lv.net;
+    lv.making = 0;
+    lv.amount = lv.tare * rate;
+  }
   lv.unit   = String(doc["wu"] | latest.unit);
 
   // Jobs without serial info (quick print, old app) print without one.
@@ -916,6 +924,23 @@ void fillLiveJob(JsonDocument& doc, LiveValues& lv) {
     return String(b);
   };
 
+  // "Align weight units" ('al' from the app): right-align every weight in
+  // text to one width so the unit sits in the same column on each line
+  // (printer fonts are monospace). 'ss' is the stone text the app already
+  // put, padded, into the tpl's; it is re-padded if a live weight is wider.
+  // QR/barcode data is never padded.
+  const bool align = doc["al"] | 0;
+  const String ss  = String(doc["ss"] | "");
+  int width = ss.length();
+  if (align) {
+    const float vs[] = {lv.gross, lv.net, lv.tare, lv.metal};
+    for (float v : vs) width = max(width, (int)fmtW(v).length());
+  }
+  auto padL = [&](String t) {
+    while ((int)t.length() < width) t = " " + t;
+    return t;
+  };
+
   for (JsonObject e : doc["elements"].as<JsonArray>()) {
     const char* tpl = e["tpl"] | "";
     const char* etype = e["type"] | "";
@@ -948,6 +973,15 @@ void fillLiveJob(JsonDocument& doc, LiveValues& lv) {
     }
     if (*tpl) {
       String q = tpl;
+      const bool isData = strcmp(etype, "qr") == 0 || strcmp(etype, "bar") == 0 ||
+                          (e["qr"] | 0);
+      if (align && !isData) {
+        if (ss.length()) { String t = ss; t.trim(); q.replace(ss, padL(t)); }
+        q.replace("{net}",   padL(fmtW(lv.net)));
+        q.replace("{gross}", padL(fmtW(lv.gross)));
+        q.replace("{tare}",  padL(fmtW(lv.tare)));
+        q.replace("{metal}", padL(fmtW(lv.metal)));
+      }
       q.replace("{net}",    fmtW(lv.net));
       q.replace("{gross}",  fmtW(lv.gross));
       q.replace("{tare}",   fmtW(lv.tare));
@@ -957,9 +991,8 @@ void fillLiveJob(JsonDocument& doc, LiveValues& lv) {
       q.replace("{serial}", lv.serial);
       q.replace("{date}",   lv.date);
       q.replace("{time}",   lv.time);
-      String type = e["type"] | "";
-      if (type == "qr" || type == "bar" || (e["qr"] | 0)) e["data"] = q;
-      else                                                e["text"] = q;
+      if (isData) e["data"] = q;
+      else        e["text"] = q;
       // A QR the app sent as a bitmap: drop the stale picture so it is
       // redrawn from the new data (executePrintJob).
       if (e["qr"] | 0) e.remove("bmp");
@@ -981,10 +1014,11 @@ void fillLiveJob(JsonDocument& doc, LiveValues& lv) {
     const char* pre  = e["pre"]  | "";
     const char* suf  = e["suf"]  | "";
     const char* unit = e["unit"] | latest.unit;
-    char buf[64];
-    snprintf(buf, sizeof(buf), "%s%.*f%s%s%s", pre, (int)lv.dec,
-             g < 0 ? 0.0f : g, *unit ? " " : "", unit, suf);
-    e["text"] = (const char*)buf;
+    char num[40];
+    snprintf(num, sizeof(num), "%.*f%s%s", (int)lv.dec,
+             g < 0 ? 0.0f : g, *unit ? " " : "", unit);
+    String t = align ? padL(String(num)) : String(num);
+    e["text"] = String(pre) + t + suf;
   }
 }
 

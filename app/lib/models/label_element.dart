@@ -220,6 +220,13 @@ class LabelElement {
   });
 
   Map<String, dynamic> toJson(LabelContext ctx) {
+    // Text prints from the aligned context; QR/barcode data from the raw one.
+    final raw = ctx;
+    final txt = ctx.forText;
+    return _toJson(txt, raw);
+  }
+
+  Map<String, dynamic> _toJson(LabelContext ctx, LabelContext raw) {
     // Tokens the ESP32 re-fills on a physical-button or auto print: the live
     // scale reading, values derived from it, the next serial and the clock.
     // {stone} is operator-entered, not read from the scale, so it is always
@@ -258,7 +265,19 @@ class LabelElement {
     // Text and barcodes can't carry control characters, so they get a space.
     String flat(String s, {bool keepLive = false}) => resolve(s, keepLive: keepLive)
         .replaceAll('{nl}', ' ').replaceAll('{tab}', ' ');
-    String qrResolve(String s, {bool keepLive = false}) => resolve(s, keepLive: keepLive)
+    // QR/barcode data: weights unpadded (raw context).
+    String rawResolve(String s, {bool keepLive = false}) {
+      var r = s;
+      if (!keepLive) {
+        r = r
+          .replaceAll('{net}',    raw.netStr)  .replaceAll('{gross}', raw.grossStr)
+          .replaceAll('{tare}',   raw.tareStr) .replaceAll('{metal}', raw.metalStr);
+      }
+      return resolve(r.replaceAll('{stone}', raw.stoneStr), keepLive: keepLive);
+    }
+    String barFlat(String s, {bool keepLive = false}) => rawResolve(s, keepLive: keepLive)
+        .replaceAll('{nl}', ' ').replaceAll('{tab}', ' ');
+    String qrResolve(String s, {bool keepLive = false}) => rawResolve(s, keepLive: keepLive)
         .replaceAll('\r\n', '{nl}').replaceAll('\n', '{nl}')
         .replaceAll('{nl}', '\r').replaceAll('{tab}', '\t');
 
@@ -318,8 +337,8 @@ class LabelElement {
         // 'dig' tells the ESP32 to strip non-digits after filling in live
         // values on button/auto prints, like the app does here.
         final bdata  = barcodeDigitsOnly
-            ? flat(digitsOnlyFields(data, ctx))
-            : flat(data);
+            ? barFlat(digitsOnlyFields(data, raw))
+            : barFlat(data);
         // Numbers-only barcodes saved before the thickness was stored get
         // easy-to-scan 2-dot bars.
         final narrow = barcodeBarDots > 0
@@ -331,7 +350,7 @@ class LabelElement {
                 'hr': 1, 'rot': rotation,
                 'narrow': narrow, 'wide': narrow * 2, 'data': bdata,
                 if (barcodeDigitsOnly) 'dig': 1},
-            data, () => flat(data, keepLive: true));
+            data, () => barFlat(data, keepLive: true));
       case ElType.box:
         return {'type': 'box', 'x': x, 'y': y, 'xe': xEnd, 'ye': yEnd, 't': thickness};
       case ElType.logo:
@@ -356,6 +375,10 @@ class LabelContext {
   final String product, purity, hsn, category, code;
   final String rateStr, amountStr, makingStr;
   final String shopName, companyName, companyAddress, companyPhone, companyGst;
+  /// Settings → "Align weight units": pad every weight to the same width so
+  /// the unit lands in the same column on every line (printer fonts are
+  /// monospace). Text only — QR and barcode data stay unpadded.
+  final bool alignUnits;
 
   const LabelContext({
     required this.netStr, required this.grossStr, required this.tareStr,
@@ -367,5 +390,29 @@ class LabelContext {
     this.rateStr = '', this.amountStr = '', this.makingStr = '',
     this.shopName = '', this.companyName = '',
     this.companyAddress = '', this.companyPhone = '', this.companyGst = '',
+    this.alignUnits = false,
   });
+
+  /// Width every weight is right-aligned to: the longest of them.
+  int get weightWidth => [netStr, grossStr, tareStr, stoneStr, metalStr]
+      .fold(0, (w, s) => s.length > w ? s.length : w);
+
+  /// The context text elements print from: weights right-aligned to
+  /// [weightWidth] when [alignUnits] is on ("1.53 g" -> "  1.53 g" next to
+  /// "547.07 g"). The numbers themselves are unchanged.
+  LabelContext get forText {
+    if (!alignUnits) return this;
+    final w = weightWidth;
+    String p(String s) => s.isEmpty ? s : s.padLeft(w);
+    return LabelContext(
+      netStr: p(netStr), grossStr: p(grossStr), tareStr: p(tareStr),
+      stoneStr: p(stoneStr), metalStr: p(metalStr),
+      serial: serial, dateStr: dateStr, timeStr: timeStr,
+      product: product, purity: purity, hsn: hsn, category: category, code: code,
+      rateStr: rateStr, amountStr: amountStr, makingStr: makingStr,
+      shopName: shopName, companyName: companyName,
+      companyAddress: companyAddress, companyPhone: companyPhone,
+      companyGst: companyGst,
+    );
+  }
 }

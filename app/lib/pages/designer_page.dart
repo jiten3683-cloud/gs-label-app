@@ -7,6 +7,7 @@ import 'package:qr_flutter/qr_flutter.dart';
 
 import '../services/db_service.dart';
 import '../models/label_element.dart';
+import '../widgets/label_canvas.dart' show kFontsBySize, fontSizeStep;
 
 // TSPL font heights in dots (203 DPI ≈ 8 dots/mm)
 const _fontDotH = {
@@ -561,8 +562,8 @@ class _Inspector extends StatelessWidget {
 
     Widget fontPicker() => DropdownButton<String>(
       value: el.font, isDense: true,
-      items: ['1','2','3','4','5','6','7','8']
-          .map((f) => DropdownMenuItem(value: f, child: Text('F$f'))).toList(),
+      items: kFontsBySize
+          .map((f) => DropdownMenuItem(value: f, child: Text('${fontSizeStep(f)}'))).toList(),
       onChanged: (v) { el.font = v ?? '3'; onChange(); },
     );
     Widget scalePickers() => Row(mainAxisSize: MainAxisSize.min, children: [

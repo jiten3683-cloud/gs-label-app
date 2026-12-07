@@ -120,6 +120,16 @@ class DeviceLink extends ChangeNotifier {
         ? jsonDecode(jsonEncode(base['job'])) as Map<String, dynamic> : null;
     String barcode = '', qr = '';
     if (job != null) {
+      // Align weight units ('al'): text weights right-aligned to one width,
+      // like the firmware; QR/barcode data stays unpadded.
+      final align = job['al'] == 1;
+      final ss    = job['ss'] as String? ?? '';
+      var width = ss.length;
+      for (final k in ['g', 'nt', 't', 'm']) {
+        final l = w(d(k)).length;
+        if (l > width) width = l;
+      }
+      String tw(double v) => align ? w(v).padLeft(width) : w(v);
       final vals = {
         '{net}':    w(d('nt')),
         '{gross}':  w(d('g')),
@@ -135,6 +145,13 @@ class DeviceLink extends ChangeNotifier {
         final tpl = e['tpl'];
         if (tpl is String && tpl.isNotEmpty) {
           var s = tpl;
+          final isData = e['qr'] == 1 || e['type'] == 'qr' || e['type'] == 'bar';
+          if (align && !isData) {
+            if (ss.isNotEmpty) s = s.replaceAll(ss, ss.trimLeft().padLeft(width));
+            s = s
+                .replaceAll('{net}', tw(d('nt'))).replaceAll('{gross}', tw(d('g')))
+                .replaceAll('{tare}', tw(d('t'))).replaceAll('{metal}', tw(d('m')));
+          }
           vals.forEach((k, v) => s = s.replaceAll(k, v));
           if (e['qr'] == 1) {
             // QR drawn as a bitmap: redraw it with the printed values.
@@ -147,8 +164,9 @@ class DeviceLink extends ChangeNotifier {
           };
           if (g != null) {
             final u = e['unit'] as String? ?? unit;
-            e['text'] = '${e['pre'] ?? ''}${g.toStringAsFixed(dec)}'
-                '${u.isEmpty ? '' : ' $u'}${e['suf'] ?? ''}';
+            var t = '${g.toStringAsFixed(dec)}${u.isEmpty ? '' : ' $u'}';
+            if (align) t = t.padLeft(width);
+            e['text'] = '${e['pre'] ?? ''}$t${e['suf'] ?? ''}';
           }
         }
         if (e['type'] == 'bar' && barcode.isEmpty) barcode = e['data'] as String? ?? '';

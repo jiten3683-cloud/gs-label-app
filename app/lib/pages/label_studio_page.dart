@@ -1415,8 +1415,8 @@ class _PropertiesSectionState extends State<_PropertiesSection> {
       const SizedBox(height: 2),
       DropdownButton<String>(
         value: val, isDense: true,
-        items: ['1','2','3','4','5','6','7','8']
-            .map((f) => DropdownMenuItem(value: f, child: Text('F$f'))).toList(),
+        items: kFontsBySize
+            .map((f) => DropdownMenuItem(value: f, child: Text('${fontSizeStep(f)}'))).toList(),
         onChanged: (v) { cb(v); widget.onChange(); },
       ),
     ],

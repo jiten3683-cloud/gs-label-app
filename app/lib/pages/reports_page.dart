@@ -728,6 +728,7 @@ class _LabelPreviewSheetState extends State<_LabelPreviewSheet> {
         companyAddress: s['company_address'] ?? '',
         companyPhone:   s['company_phone']   ?? '',
         companyGst:     s['company_gst']     ?? '',
+        alignUnits:     (s['weight_align_units'] ?? '1') == '1',
       );
 
       // Try designer elements first, then fall back to line-based text
@@ -792,7 +793,7 @@ class _LabelPreviewSheetState extends State<_LabelPreviewSheet> {
     for (final raw in lines) {
       if (raw.trim().isEmpty) { y += 20; continue; }
       elems.add({'type': 'text', 'x': 8, 'y': y, 'font': '3', 'xs': 1, 'ys': 1, 'rot': 0,
-          'text': _resolveVars(raw, ctx)});
+          'text': _resolveVars(raw, ctx.forText)});
       y += 32;
     }
     return elems;

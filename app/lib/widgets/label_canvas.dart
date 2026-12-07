@@ -10,6 +10,15 @@ const kFontDotH = {
   '6': 19, '7': 27, '8': 21,
 };
 
+/// Printer font numbers from smallest to largest. TSC fonts 6-8 are smaller
+/// than font 5, so pickers list them in this order and show the position
+/// (size 1-8) instead of the printer's font number. The template still stores
+/// the font number, so saved labels print exactly as before.
+const kFontsBySize = ['1', '6', '2', '8', '3', '7', '4', '5'];
+
+/// Size step 1-8 shown to the user for printer font [font].
+int fontSizeStep(String font) => kFontsBySize.indexOf(font) + 1;
+
 Barcode barcodeForType(String t) => switch (t) {
   '39'    => Barcode.code39(),
   'EAN13' => Barcode.ean13(),

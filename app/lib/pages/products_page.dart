@@ -143,8 +143,11 @@ class _ProductsPageState extends State<ProductsPage> {
   String _subtitle(Map<String, dynamic> p) {
     final parts = <String>[];
     if ((p['purity'] as String? ?? '').isNotEmpty) parts.add(p['purity'] as String);
+    final onTare = (p['rate_on_tare'] as num? ?? 0) == 1;
     if ((p['rate'] as num? ?? 0) > 0) {
-      parts.add('₹${(p['rate'] as num).toStringAsFixed(0)}/g');
+      parts.add('${onTare ? 'Stone ' : ''}₹${(p['rate'] as num).toStringAsFixed(0)}/g');
+    } else if (onTare) {
+      parts.add('Stone = Tare');
     }
     if ((p['hsn'] as String? ?? '').isNotEmpty) parts.add('HSN: ${p['hsn']}');
     return parts.isEmpty ? 'No details' : parts.join('  •  ');
@@ -179,6 +182,9 @@ class _ProductFormState extends State<_ProductForm> {
   final _rateCtrl    = TextEditingController();
   final _makingCtrl  = TextEditingController();
   String _category   = 'Gold';
+  // Jewellery: tare is the stone weight (Net = Gross − Stone) and the rate is
+  // charged on the stone, so the stone price prints on the tag as {amount}.
+  bool _rateOnTare   = false;
   bool _saving = false;
 
   static const _categories = ['Gold', 'Silver', 'Diamond', 'Other'];
@@ -199,6 +205,7 @@ class _ProductFormState extends State<_ProductForm> {
       _rateCtrl.text   = (e['rate']    as num? ?? 0).toString();
       _makingCtrl.text = (e['making']  as num? ?? 0).toString();
       _category        = e['category'] as String? ?? 'Gold';
+      _rateOnTare      = (e['rate_on_tare'] as num? ?? 0) == 1;
       if (!_categories.contains(_category)) _category = 'Gold';
     }
   }
@@ -220,6 +227,8 @@ class _ProductFormState extends State<_ProductForm> {
       hsn:      _hsnCtrl.text.trim(),
       rate:     double.tryParse(_rateCtrl.text) ?? 0,
       making:   double.tryParse(_makingCtrl.text) ?? 0,
+      templateId: widget.existing?['template_id'] as int?,
+      rateOnTare: _rateOnTare,
     );
     widget.onSaved();
     if (mounted) Navigator.pop(context);
@@ -268,10 +277,26 @@ class _ProductFormState extends State<_ProductForm> {
           const SizedBox(height: 12),
           _tf(_purityCtrl, 'Purity (custom override)', TextInputType.text),
           _tf(_hsnCtrl,    'HSN Code',           TextInputType.number),
+          Card(
+            margin: const EdgeInsets.only(bottom: 12),
+            child: SwitchListTile(
+              value: _rateOnTare,
+              onChanged: (v) => setState(() => _rateOnTare = v),
+              title: const Text('Stone weight = Tare (rate on stone)'),
+              subtitle: Text(_rateOnTare
+                  ? 'Tare is the stone weight: Net = Gross − Stone. '
+                    'Stone price = Tare × Rate, printed with {amount}.'
+                  : 'Off: Amount = Net × Rate + Making.'),
+            ),
+          ),
           Row(children: [
-            Expanded(child: _tf(_rateCtrl,  'Rate/gram (₹)', TextInputType.number)),
-            const SizedBox(width: 12),
-            Expanded(child: _tf(_makingCtrl,'Making (%)',    TextInputType.number)),
+            Expanded(child: _tf(_rateCtrl,
+                _rateOnTare ? 'Stone rate/gram (₹)' : 'Rate/gram (₹)',
+                TextInputType.number)),
+            if (!_rateOnTare) ...[
+              const SizedBox(width: 12),
+              Expanded(child: _tf(_makingCtrl,'Making (%)', TextInputType.number)),
+            ],
           ]),
           const SizedBox(height: 16),
           SizedBox(

@@ -17,7 +17,7 @@ class DbService {
     final dir = await getApplicationDocumentsDirectory();
     _db = await openDatabase(
       p.join(dir.path, 'gs_label.db'),
-      version: 6,
+      version: 7,
       onCreate: _onCreate,
       onUpgrade: _onUpgrade,
     );
@@ -46,7 +46,8 @@ class DbService {
         hsn         TEXT NOT NULL DEFAULT '',
         rate        REAL NOT NULL DEFAULT 0,
         making      REAL NOT NULL DEFAULT 0,
-        template_id INTEGER
+        template_id INTEGER,
+        rate_on_tare INTEGER NOT NULL DEFAULT 0
       )
     ''');
     await db.execute('''
@@ -133,6 +134,10 @@ class DbService {
     if (oldV < 6) {
       // Store complete resolved job JSON for label preview & reprint from reports
       try { await db.execute("ALTER TABLE prints ADD COLUMN job_snapshot TEXT DEFAULT ''"); } catch (_) {}
+    }
+    if (oldV < 7) {
+      // Jewellery: tare = stone weight, rate charged on the stone (tare)
+      try { await db.execute('ALTER TABLE products ADD COLUMN rate_on_tare INTEGER NOT NULL DEFAULT 0'); } catch (_) {}
     }
   }
 
@@ -309,11 +314,13 @@ class DbService {
     int? id, required String name, String code = '',
     String category = '', String purity = '', String hsn = '',
     double rate = 0, double making = 0, int? templateId,
+    bool rateOnTare = false,
   }) async {
     final row = <String, dynamic>{
       'name': name, 'code': code.isEmpty ? null : code,
       'category': category, 'purity': purity, 'hsn': hsn,
       'rate': rate, 'making': making, 'template_id': templateId,
+      'rate_on_tare': rateOnTare ? 1 : 0,
     };
     if (id == null) return _db.insert('products', row);
     await _db.update('products', row, where: 'id=?', whereArgs: [id]);
