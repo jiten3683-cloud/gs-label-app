@@ -146,6 +146,16 @@ class _ScalePageState extends State<ScalePage> {
   // Serial number preview
   String _nextSerialStr   = '';
 
+  // ── Edit lines before print (Settings switch + per-line "Edit before
+  // print" in Label Studio). Keys are the element's index in the template.
+  bool _editLinesOn = false;
+  List<({int idx, String raw})> _editLines = [];
+  /// Every text line of the chosen designer template (for "Choose lines").
+  List<({int idx, String raw})> _textLines = [];
+  final Map<int, TextEditingController> _editCtrls = {};
+  /// Lines the operator actually changed — only these replace the design.
+  final Set<int> _editChanged = {};
+
   @override void initState() {
     super.initState();
     _loadSettings();
@@ -185,6 +195,7 @@ class _ScalePageState extends State<ScalePage> {
     for (final c in [_productCtrl, _purityCtrl, _hsnCtrl, _rateCtrl, _makingCtrl,
         _copiesCtrl, _stoneCtrl, _manGrossCtrl, _manTareCtrl,
         _appTareCtrl, _qp1Ctrl, _qp2Ctrl, _qp3Ctrl]) c.dispose();
+    for (final c in _editCtrls.values) c.dispose();
     super.dispose();
   }
 
@@ -229,6 +240,125 @@ class _ScalePageState extends State<ScalePage> {
       _templateId = _templates.first['id'] as int;
     }
     if (mounted) setState(() {});
+    await _loadEditLines();
+  }
+
+  // ── Edit lines before print ────────────────────────────────────────────────
+  /// Reads which text lines of the chosen template are marked "Edit before
+  /// print". Called on start, template change and after Settings/Studio saves.
+  Future<void> _loadEditLines({bool keepEdits = true}) async {
+    final db = context.read<DbService>();
+    final ms = await db.getAllSettings();
+    final on = (ms['edit_lines_before_print'] ?? '0') == '1';
+    // Shop/company text may have just changed in Settings.
+    _shopName       = ms['shop_name']       ?? '';
+    _companyName    = ms['company_name']    ?? '';
+    _companyAddress = ms['company_address'] ?? '';
+    _companyPhone   = ms['company_phone']   ?? '';
+    _companyGst     = ms['company_gst']     ?? '';
+    final lines = <({int idx, String raw})>[];
+    final texts = <({int idx, String raw})>[];
+    if (on && _templateId != null) {
+      final row = await db.getTemplate(_templateId!);
+      try {
+        final list = jsonDecode(row?['json'] as String? ?? '[]');
+        if (list is List) {
+          var i = 0;
+          for (final m in list.whereType<Map>()) {
+            if ((m['t'] ?? 'text') == 'text') {
+              final l = (idx: i, raw: m['text'] as String? ?? '');
+              texts.add(l);
+              if (m['ed'] == true) lines.add(l);
+            }
+            i++;
+          }
+        }
+      } catch (_) {}
+    }
+    if (!mounted) return;
+    setState(() {
+      // A line keeps the operator's text only if it is still the same line.
+      final old = {for (final l in _editLines) l.idx: l.raw};
+      _editChanged.removeWhere((i) =>
+          !keepEdits || !lines.any((l) => l.idx == i && old[i] == l.raw));
+      for (final i in _editCtrls.keys.toList()) {
+        if (!lines.any((l) => l.idx == i)) _editCtrls.remove(i)!.dispose();
+      }
+      for (final l in lines) { _editCtrls.putIfAbsent(l.idx, TextEditingController.new); }
+      _editLinesOn = on;
+      _editLines   = lines;
+      _textLines   = texts;
+    });
+    _refreshEditDefaults();
+  }
+
+  /// Puts the current product/shop values into every line the operator has
+  /// not changed, so the box always shows what will print.
+  void _refreshEditDefaults() {
+    if (_editLines.isEmpty) return;
+    final ctx = _buildCtx(_nextSerialStr);
+    for (final l in _editLines) {
+      if (_editChanged.contains(l.idx)) continue;
+      _editCtrls[l.idx]?.text = editableLineText(l.raw, ctx);
+    }
+  }
+
+  /// Tick which lines of this template can be changed before printing.
+  /// Saved into the template, so the choice stays for next time.
+  Future<void> _chooseEditLines() async {
+    if (_templateId == null || _textLines.isEmpty) return;
+    final ctx = _buildCtx(_nextSerialStr);
+    final picked = {for (final l in _editLines) l.idx};
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (dctx) => StatefulBuilder(builder: (dctx, setD) => AlertDialog(
+        title: const Text('Lines to edit before print'),
+        contentPadding: const EdgeInsets.fromLTRB(8, 16, 8, 0),
+        content: SizedBox(width: double.maxFinite, child: ListView(
+          shrinkWrap: true,
+          children: [
+            for (final l in _textLines) CheckboxListTile(
+              value: picked.contains(l.idx),
+              onChanged: (v) => setD(() => v == true ? picked.add(l.idx) : picked.remove(l.idx)),
+              title: Text(() {
+                final t = editableLineText(l.raw, ctx).trim();
+                return t.isEmpty ? '(empty)' : t;
+              }(), maxLines: 2, overflow: TextOverflow.ellipsis),
+              subtitle: l.raw.contains('{') ? Text(_editLineCaption(l.raw),
+                  style: const TextStyle(fontSize: 11)) : null,
+              controlAffinity: ListTileControlAffinity.leading,
+              dense: true,
+            ),
+          ],
+        )),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(dctx, false), child: const Text('CANCEL')),
+          FilledButton(onPressed: () => Navigator.pop(dctx, true), child: const Text('SAVE')),
+        ],
+      )),
+    );
+    if (ok != true || !mounted) return;
+    await context.read<DbService>().setEditableLines(_templateId!, picked);
+    // templateVersion listener reloads the lines.
+  }
+
+  void _resetEditLine(int idx) {
+    setState(() => _editChanged.remove(idx));
+    _refreshEditDefaults();
+  }
+
+  void _resetAllEditLines() {
+    setState(_editChanged.clear);
+    _refreshEditDefaults();
+  }
+
+  /// "{product} {purity}" -> "Product Purity" — the box's caption.
+  static String _editLineCaption(String raw) {
+    final c = raw.replaceAllMapped(RegExp(r'\{(\w+)\}'), (m) {
+      final w = m[1]!;
+      return w[0].toUpperCase() + w.substring(1);
+    }).replaceAll(RegExp(r'\s+'), ' ').trim();
+    return c.isEmpty ? 'Line' : c;
   }
 
   Future<void> _refreshQueueCount() async {
@@ -306,7 +436,10 @@ class _ScalePageState extends State<ScalePage> {
           _rateOnTare       = (p['rate_on_tare'] as num? ?? 0) == 1;
           final tid = p['template_id'] as int?;
           if (tid != null && _templates.any((t) => t['id'] == tid)) _templateId = tid;
+          // New item: its own product/shop text, not the last item's edits.
+          _editChanged.clear();
         });
+        _loadEditLines(keepEdits: false);
       }),
     );
   }
@@ -379,13 +512,19 @@ class _ScalePageState extends State<ScalePage> {
       final list = jsonDecode(tplJson);
       if (list is! List) return [];
       final result = <Map<String, dynamic>>[];
+      var idx = -1;
       for (final m in list.whereType<Map>()) {
+        idx++;
+        // A line changed on the Scale page prints the operator's text; live
+        // tokens left in it ({net}, {serial}…) still fill in as usual.
+        final edited = _editLinesOn && m['ed'] == true && _editChanged.contains(idx)
+            ? _editCtrls[idx]?.text : null;
         final t = ElType.values.firstWhere(
             (e) => e.name == (m['t'] ?? 'text'), orElse: () => ElType.text);
         final isBold = m['bold'] as bool? ?? false;
         final resolved = LabelElement(
           type: t, x: m['x'] ?? 10, y: m['y'] ?? 10,
-          text: m['text'] ?? '', font: m['font'] ?? '3',
+          text: edited ?? m['text'] ?? '', font: m['font'] ?? '3',
           xScale: m['xs'] ?? 1, yScale: m['ys'] ?? 1, rotation: m['rot'] ?? 0,
           bold: isBold,
           data: m['data'] ?? '', barcodeType: m['btype'] ?? '128',
@@ -526,6 +665,7 @@ class _ScalePageState extends State<ScalePage> {
     _companyPhone    = ms['company_phone']    ?? '';
     _companyGst      = ms['company_gst']      ?? '';
 
+    _refreshEditDefaults();
     final ctx      = _buildCtx('PREVIEW');
     final elements = _resolveTemplate(tplRow, ctx);
     final wMm      = tplRow['width_mm']  as int? ?? 50;
@@ -606,6 +746,8 @@ class _ScalePageState extends State<ScalePage> {
       'stone': _stoneG, 'rate': _rate, 'mk': _making,
       //   rt    — rate on tare: tare is the stone, amount = tare × rate
       if (_rateOnTare) 'rt': 1,
+      //   lc    — keep logos in the printer: sent once, then PUTBMP by name
+      if (await db.getSetting('logo_cache', def: '1') == '1') 'lc': 1,
       'dt': {'d': ctx.dateStr, 't': ctx.timeStr},
       if (!_manualMode) 'tr': _appTareG,
       'elements': elements,
@@ -851,7 +993,10 @@ class _ScalePageState extends State<ScalePage> {
             decoration: const InputDecoration(labelText: 'Template', border: OutlineInputBorder()),
             items: _templates.map((t) => DropdownMenuItem<int>(
                 value: t['id'] as int, child: Text(t['name'] as String))).toList(),
-            onChanged: (v) => setState(() => _templateId = v),
+            onChanged: (v) {
+              setState(() => _templateId = v);
+              _loadEditLines(keepEdits: false);
+            },
           )),
           const SizedBox(width: 8),
           SizedBox(width: 90, child: _tf(_copiesCtrl, 'Copies', TextInputType.number)),
@@ -875,6 +1020,12 @@ class _ScalePageState extends State<ScalePage> {
             ),
           ]),
         const SizedBox(height: 8),
+
+        // ── Edit lines before print ─────────────────────────────────────────
+        if (_editLinesOn && _textLines.isNotEmpty) ...[
+          _editLinesCard(),
+          const SizedBox(height: 10),
+        ],
 
         // ── Preview + Print ─────────────────────────────────────────────────
         Row(children: [
@@ -962,6 +1113,68 @@ class _ScalePageState extends State<ScalePage> {
         ])),
         const SizedBox(height: 24),
       ]),
+    );
+  }
+
+  Widget _editLinesCard() {
+    final cs = Theme.of(context).colorScheme;
+    return Card(
+      margin: EdgeInsets.zero,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 6, 6, 10),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Row(children: [
+            Icon(Icons.edit_note, color: cs.primary),
+            const SizedBox(width: 6),
+            const Expanded(child: Text('Label lines — edit or leave as is',
+                style: TextStyle(fontWeight: FontWeight.bold))),
+            if (_editChanged.isNotEmpty)
+              IconButton(
+                onPressed: _resetAllEditLines,
+                icon: const Icon(Icons.undo, size: 20),
+                tooltip: 'Reset all lines',
+              ),
+            TextButton.icon(
+              onPressed: _chooseEditLines,
+              icon: const Icon(Icons.checklist, size: 18),
+              label: const Text('Choose lines'),
+              style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
+            ),
+          ]),
+          if (_editLines.isEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 4, right: 6),
+              child: Text('No lines chosen yet — tap "Choose lines" and tick the '
+                  'lines (product, shop name…) you want to change before printing.',
+                  style: TextStyle(fontSize: 12, color: Colors.grey.shade500)),
+            ),
+          const SizedBox(height: 4),
+          for (final l in _editLines) Padding(
+            padding: const EdgeInsets.only(top: 8, right: 6),
+            child: TextField(
+              controller: _editCtrls[l.idx],
+              textInputAction: TextInputAction.next,
+              onChanged: (_) {
+                if (!_editChanged.contains(l.idx)) setState(() => _editChanged.add(l.idx));
+              },
+              decoration: InputDecoration(
+                labelText: _editLineCaption(l.raw),
+                isDense: true,
+                border: const OutlineInputBorder(),
+                filled: _editChanged.contains(l.idx),
+                fillColor: Colors.amber.withValues(alpha: 0.15),
+                helperText: _editChanged.contains(l.idx) ? 'Changed — prints your text' : null,
+                suffixIcon: _editChanged.contains(l.idx)
+                    ? IconButton(
+                        icon: const Icon(Icons.undo, size: 18),
+                        tooltip: 'Back to original',
+                        onPressed: () => _resetEditLine(l.idx))
+                    : null,
+              ),
+            ),
+          ),
+        ]),
+      ),
     );
   }
 

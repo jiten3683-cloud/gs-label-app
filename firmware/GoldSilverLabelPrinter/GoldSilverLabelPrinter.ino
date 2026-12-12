@@ -44,7 +44,7 @@
 #define PRINT_LED_PIN  14    // Print activity LED (original JBCTAG Pirtn_LED pin)
 
 #define SCALE_BAUD    9600
-#define PRINTER_BAUD  9600   // must match Serial.begin() below
+#define PRINTER_BAUD  9600   // default; the app can change it (cmd "pbaud", NVS "pbaud")
 
 // ── BLE UUIDs (must match Flutter app) ───────────────────────────────────────
 #define SERVICE_UUID      "6f0a0001-7b9a-4e9f-9b46-1d7b3a2c0001"
@@ -77,6 +77,25 @@ String        cmdBuffer = "";
 // "Printer Type" setting (job label 'pt' and "sync" 'pt'), kept in NVS "ptype"
 // so boot/test/feed and old stored jobs use the right language.
 bool lmpMode = false;
+
+// Printer UART speed. 9600 is the factory default of TSC/Gainscha printers;
+// the app's "Printer Baud Rate" changes printer and bridge together (cmd
+// "pbaud"), because at 9600 a 300 dpi logo + QR bitmap takes ~5 s to send.
+uint32_t printerBaud = PRINTER_BAUD;
+
+// Logos kept in the printer (job flag 'lc'): each logo is DOWNLOADed once as
+// a 1-bit BMP to printer flash ("GSL<slot>.BMP") and every label only sends a
+// short PUTBMP. Slot = order of the logo in the job. NVS "lgh<slot>" = hash
+// of the picture stored there; it is sent again when the picture changes and
+// once after every bridge power-on (printer swapped / flash erased).
+#define LOGO_SLOTS 4
+uint32_t logoHash[LOGO_SLOTS]     = {0};
+// The app's key for the logo in each slot ('lk': hash of its bitmap + dpi +
+// direction). Reported to the app (sync / "lk" status) for slots stored this
+// boot; the app then leaves the bitmap out of the job (much less to send
+// over BLE) and the logo is printed from the printer. NVS "lgk<slot>".
+uint32_t logoKey[LOGO_SLOTS]      = {0};
+bool     logoSentBoot[LOGO_SLOTS] = {false};
 
 // Last complete print-job JSON — used by button to reprint
 String lastPrintJson = "";
@@ -273,6 +292,95 @@ void tsplBox(int x, int y, int xe, int ye, int thick) {
 
 void tsplLogo(int x, int y, const String& name) {
   Serial.printf("PUTBMP %d,%d,\"%s\"\r\n", x, y, name.c_str());
+}
+
+static uint32_t fnv1a(const uint8_t* d, size_t n, uint32_t h = 2166136261u) {
+  for (size_t i = 0; i < n; i++) { h ^= d[i]; h *= 16777619u; }
+  return h;
+}
+
+static void le16(uint8_t* p, uint16_t v) { p[0] = v; p[1] = v >> 8; }
+static void le32(uint8_t* p, uint32_t v) { p[0] = v; p[1] = v >> 8; p[2] = v >> 16; p[3] = v >> 24; }
+
+// Sends a finished BITMAP picture: [buf] = rows top to bottom, [bw] bytes per
+// row, exactly the bytes the BITMAP command takes (MSB first, bit 0 = black).
+// With [slot] >= 0 the picture is kept in the printer and printed by PUTBMP.
+void notifyLogoKeys();
+
+void sendLogoBitmap(int x, int y, int bw, int bh, const uint8_t* buf, int slot,
+                    uint32_t key) {
+  if (slot < 0 || slot >= LOGO_SLOTS) {
+    Serial.printf("BITMAP %d,%d,%d,%d,0,", x, y, bw, bh);
+    Serial.write(buf, (size_t)bw * bh);
+    Serial.print("\r\n");
+    return;
+  }
+  uint8_t dim[4]; le16(dim, bw); le16(dim + 2, bh);
+  const uint32_t h = fnv1a(buf, (size_t)bw * bh, fnv1a(dim, 4)) | 1;   // never 0
+  char name[16];
+  snprintf(name, sizeof(name), "GSL%d.BMP", slot);
+  if (!logoSentBoot[slot] || logoHash[slot] != h) {
+    // 1-bit BMP, palette 0 = black / 1 = white, so the bits are the same as
+    // BITMAP's. Rows bottom-up, each padded to 4 bytes with white.
+    const int rowB = ((bw * 8 + 31) / 32) * 4;
+    const uint32_t size = 62 + (uint32_t)rowB * bh;
+    uint8_t hd[62] = {0};
+    hd[0] = 'B'; hd[1] = 'M'; le32(hd + 2, size); le32(hd + 10, 62);
+    le32(hd + 14, 40); le32(hd + 18, bw * 8); le32(hd + 22, bh);
+    le16(hd + 26, 1); le16(hd + 28, 1); le32(hd + 34, (uint32_t)rowB * bh);
+    le32(hd + 38, 2835); le32(hd + 42, 2835); le32(hd + 46, 2); le32(hd + 50, 2);
+    // palette[0] = black (already 0), palette[1] = white
+    hd[58] = 0xFF; hd[59] = 0xFF; hd[60] = 0xFF;
+    Serial.printf("KILL F,\"%s\"\r\n", name);
+    Serial.printf("DOWNLOAD F,\"%s\",%lu,", name, (unsigned long)size);
+    Serial.write(hd, 62);
+    for (int r = bh - 1; r >= 0; r--) {
+      Serial.write(buf + (size_t)r * bw, bw);
+      for (int pad = bw; pad < rowB; pad++) Serial.write((uint8_t)0xFF);
+    }
+    Serial.print("\r\n");
+    Serial.flush();
+    delay(150);                       // let the printer finish writing flash
+    logoHash[slot] = h;
+    logoSentBoot[slot] = true;
+    char nk[8]; snprintf(nk, sizeof(nk), "lgh%d", slot);
+    prefs.putULong(nk, h);
+    logoKey[slot] = key;
+    snprintf(nk, sizeof(nk), "lgk%d", slot);
+    prefs.putULong(nk, key);
+    notifyLogoKeys();
+  } else if (key && logoKey[slot] != key) {
+    // Same picture, new app key (e.g. app reinstalled): just remember it.
+    logoKey[slot] = key;
+    char nk[8]; snprintf(nk, sizeof(nk), "lgk%d", slot);
+    prefs.putULong(nk, key);
+    notifyLogoKeys();
+  }
+  Serial.printf("PUTBMP %d,%d,\"%s\"\r\n", x, y, name);
+}
+
+// Tells the app which logos are in the printer now (slots stored this boot).
+void notifyLogoKeys() {
+  if (!deviceConnected || !pCharStatus) return;
+  StaticJsonDocument<160> r;
+  r["status"] = "lk";
+  JsonArray a = r.createNestedArray("k");
+  for (int i = 0; i < LOGO_SLOTS; i++) a.add(logoSentBoot[i] ? logoKey[i] : 0);
+  char out[160];
+  size_t n = serializeJson(r, out, sizeof(out));
+  pCharStatus->setValue((uint8_t*)out, n);
+  pCharStatus->notify();
+}
+
+// TSPL "SET COM1" speed code: 96 = 9600, 19 = 19200 … 115 = 115200.
+static const char* baudCode(uint32_t b) {
+  switch (b) {
+    case 19200:  return "19";
+    case 38400:  return "38";
+    case 57600:  return "57";
+    case 115200: return "115";
+    default:     return "96";
+  }
 }
 
 void tsplPrint(uint16_t copies = 1) {
@@ -494,6 +602,10 @@ void executePrintJob(JsonDocument& doc) {
   // and avoids the coordinate-origin shift that DIRECTION 1 would introduce.
   tsplBegin(w, h, gap, darkness, 2, 0);
 
+  // 'lc': keep logos in the printer (app setting "Keep logo in printer").
+  const bool useLogoCache = (doc["lc"] | 0) != 0;
+  int logoSlot = 0;
+
   for (JsonObject e : doc["elements"].as<JsonArray>()) {
     String type = e["type"] | "";
     // App >= 2026-09-30 sends a QR holding Tab/Enter as a ready bitmap
@@ -589,92 +701,68 @@ void executePrintJob(JsonDocument& doc) {
       xe = min(xe, wDots);  ye = min(ye, hDots);
       tsplBox(x, y, xe, ye, t);
 
-    } else if (type == "logo" && k != 1.0f && strlen(e["bmp"] | "") > 0) {
-      // 300 dpi: rebuild the bitmap exactly as the 203 dpi path below would
-      // print it (that path's byte order and the TSC's MSB-first, 0 = black
-      // reading), then enlarge it by k, nearest dot, and send it raw.
+    } else if (type == "logo") {
+      // Builds the picture exactly as it is printed (bytes for BITMAP: rows
+      // top to bottom, MSB first, bit 0 = black), then sends it — or, with
+      // 'lc', keeps it in the printer and prints it by name.
+      const bool isQr = (e["qr"] | 0) != 0;
+      const int  slot = (!isQr && useLogoCache) ? logoSlot++ : -1;
+      const uint32_t lk = e["lk"] | 0;
       int bw = e["bw"] | 0, bh = e["lh"] | 0;
       const char* hex = e["bmp"] | "";
-      if (bw <= 0 || bh <= 0 || (int)strlen(hex) < bw * bh * 2) continue;
-      uint8_t* buf = (uint8_t*)malloc(bw * bh);
-      if (!buf) continue;
-      for (int i = 0; i < bw * bh; i++) {
-        char nb[3] = { hex[2 * i], hex[2 * i + 1], '\0' };
-        buf[i] = (uint8_t)strtol(nb, nullptr, 16);
-      }
-      // Byte the 203 dpi path sends at (row, col) of the printed image.
-      auto sent = [&](int r, int c) {
-        return dir == 1 ? reverseByte(buf[(bh - 1 - r) * bw + (bw - 1 - c)])
-                        : reverseByte(buf[r * bw + c]);
-      };
-      const int W2 = (int)lroundf(bw * 8 * k), H2 = (int)lroundf(bh * k);
+      const bool hasBmp = bw > 0 && bh > 0 && (int)strlen(hex) >= bw * bh * 2;
+      // Final size: 300 dpi enlarges by k, nearest dot.
+      const int W2  = k != 1.0f ? (int)lroundf(bw * 8 * k) : bw * 8;
+      const int H2  = k != 1.0f ? (int)lroundf(bh * k)     : bh;
       const int bw2 = (W2 + 7) / 8;
       if (dir == 1) { x = max(0, wDots - x - W2); y = max(0, hDots - y - H2); }
-      Serial.printf("BITMAP %d,%d,%d,%d,0,", x, y, bw2, H2);
-      for (int oy = 0; oy < H2; oy++) {
-        int r = min(bh - 1, (int)(oy / k));
-        for (int ob = 0; ob < bw2; ob++) {
-          uint8_t v = 0xFF;                       // all white
-          for (int bit = 0; bit < 8; bit++) {
-            int ox = ob * 8 + bit;
-            if (ox >= W2) break;
-            int px = min(bw * 8 - 1, (int)(ox / k));
-            if (!(sent(r, px >> 3) & (0x80 >> (px & 7)))) v &= ~(0x80 >> bit);
-          }
-          Serial.write(v);
-        }
-      }
-      Serial.print("\r\n");
-      free(buf);
 
-    } else if (type == "logo") {
-      int bw = e["bw"] | 0;
-      int bh = e["lh"] | 0;
-      if (dir == 1) {
-        x = max(0, wDots - x - bw * 8);
-        y = max(0, hDots - y - bh);
-      }
-      const char* bmpHex = e["bmp"] | "";
-      if (strlen(bmpHex) > 0 && bw > 0 && bh > 0) {
-        int totalBytes = bw * bh;
-        if (dir == 1) {
-          // 180° rotation: buffer decoded bytes, send rows in reverse with bit-reversed bytes
-          uint8_t* buf = (uint8_t*)malloc(totalBytes);
-          if (buf) {
-            const char* p = bmpHex;
-            for (int i = 0; i < totalBytes && p[0] != '\0' && p[1] != '\0'; i++, p += 2) {
-              char nb[3] = { p[0], p[1], '\0' };
-              buf[i] = (uint8_t)strtol(nb, nullptr, 16);
-            }
-            Serial.printf("BITMAP %d,%d,%d,%d,0,", x, y, bw, bh);
-            for (int row = bh - 1; row >= 0; row--) {
-              for (int col = bw - 1; col >= 0; col--) {
-                Serial.write(reverseByte(buf[row * bw + col]));
-              }
-            }
-            Serial.print("\r\n");
-            free(buf);
-          } else {
-            // malloc failed — send without row/col reversal but still fix bit order
-            Serial.printf("BITMAP %d,%d,%d,%d,0,", x, y, bw, bh);
-            for (int i = 0; bmpHex[i] != '\0' && bmpHex[i+1] != '\0'; i += 2) {
-              char nb[3] = { bmpHex[i], bmpHex[i+1], '\0' };
-              Serial.write(reverseByte((uint8_t)strtol(nb, nullptr, 16)));
-            }
-            Serial.print("\r\n");
-          }
+      if (!hasBmp) {
+        // Job without the picture (NVS copy after a power cut): the logo is
+        // still in the printer if it was stored there before.
+        if (slot >= 0 && logoHash[slot] != 0 && bw > 0 && bh > 0
+            && (lk == 0 || lk == logoKey[slot])) {
+          Serial.printf("PUTBMP %d,%d,\"GSL%d.BMP\"\r\n", x, y, slot);
         } else {
-          // Normal path: TSC printer reads BITMAP bytes LSB-first, so reverse each byte
-          Serial.printf("BITMAP %d,%d,%d,%d,0,", x, y, bw, bh);
-          for (int i = 0; bmpHex[i] != '\0' && bmpHex[i+1] != '\0'; i += 2) {
-            char nb[3] = { bmpHex[i], bmpHex[i+1], '\0' };
-            Serial.write(reverseByte((uint8_t)strtol(nb, nullptr, 16)));
-          }
-          Serial.print("\r\n");
+          tsplLogo(x, y, e["name"] | "LOGO.BMP");
         }
-      } else {
-        tsplLogo(x, y, e["name"] | "LOGO.BMP");
+        continue;
       }
+      uint8_t* src = (uint8_t*)malloc((size_t)bw * bh);
+      uint8_t* out = (uint8_t*)malloc((size_t)bw2 * H2);
+      if (!src || !out) { free(src); free(out); continue; }
+      for (int i = 0; i < bw * bh; i++) {
+        char nb[3] = { hex[2 * i], hex[2 * i + 1], '\0' };
+        src[i] = (uint8_t)strtol(nb, nullptr, 16);
+      }
+      // Byte the printer gets at (row, col) at 203 dpi: TSC reads BITMAP
+      // bytes LSB-first relative to the app's data, and dir 1 is a full
+      // 180° turn (rows and bytes reversed).
+      auto sent = [&](int r, int c) {
+        return dir == 1 ? reverseByte(src[(bh - 1 - r) * bw + (bw - 1 - c)])
+                        : reverseByte(src[r * bw + c]);
+      };
+      if (k == 1.0f) {
+        for (int r = 0; r < bh; r++)
+          for (int c = 0; c < bw; c++) out[r * bw + c] = sent(r, c);
+      } else {
+        for (int oy = 0; oy < H2; oy++) {
+          int r = min(bh - 1, (int)(oy / k));
+          for (int ob = 0; ob < bw2; ob++) {
+            uint8_t v = 0xFF;                       // all white
+            for (int bit = 0; bit < 8; bit++) {
+              int ox = ob * 8 + bit;
+              if (ox >= W2) break;
+              int px = min(bw * 8 - 1, (int)(ox / k));
+              if (!(sent(r, px >> 3) & (0x80 >> (px & 7)))) v &= ~(0x80 >> bit);
+            }
+            out[oy * bw2 + ob] = v;
+          }
+        }
+      }
+      sendLogoBitmap(x, y, bw2, H2, out, slot, lk);
+      free(src);
+      free(out);
     }
   }
 
@@ -754,12 +842,15 @@ void handleCommand(const String& payload) {
       uint32_t n = doc["sn"] | 0;
       if ((doc["force"] | 0) || n > snLast) { snLast = n; prefs.putULong("snN", snLast); }
     }
-    StaticJsonDocument<96> r;
+    StaticJsonDocument<224> r;
     r["status"] = "sync";
     r["sn"]     = snLast;
     r["auto"]   = autoOn ? 1 : 0;
     r["ms"]     = millis();
-    char out[96];
+    r["pb"]     = printerBaud;
+    JsonArray lka = r.createNestedArray("lk");
+    for (int i = 0; i < LOGO_SLOTS; i++) lka.add(logoSentBoot[i] ? logoKey[i] : 0);
+    char out[224];
     size_t len = serializeJson(r, out, sizeof(out));
     pCharStatus->setValue((uint8_t*)out, len);
     pCharStatus->notify();
@@ -783,6 +874,38 @@ void handleCommand(const String& payload) {
     uint8_t dir = doc["dir"] | 0;
     if (lmpMode) lmpTestPrint("LMP PRINTER OK"); else _sendOrientationTest(dir);
     notifyStatus("ok", "test-print");
+
+  } else if (cmd == "pbaud") {
+    // {"cmd":"pbaud","b":115200,"set":1}
+    //   set 1: tell the printer first (TSPL SET COM1, at the current speed),
+    //          then switch the bridge — both change together.
+    //   set 0: the printer was set by its own tool; switch the bridge only.
+    // Then a test label prints at the new speed: no label = speeds differ.
+    uint32_t b = doc["b"] | 0;
+    if (b != 9600 && b != 19200 && b != 38400 && b != 57600 && b != 115200) {
+      notifyStatus("err", "baud");
+      return;
+    }
+    if ((doc["set"] | 0) && !lmpMode) {
+      Serial.printf("SET COM1 %s,N,8,1\r\n", baudCode(b));
+      Serial.flush();
+      delay(800);                 // printer applies the new speed
+    }
+    Serial.flush();
+    Serial.updateBaudRate(b);
+    printerBaud = b;
+    prefs.putULong("pbaud", b);
+    delay(200);
+    char msg[32];
+    snprintf(msg, sizeof(msg), "BAUD %lu OK", (unsigned long)b);
+    if (lmpMode) {
+      lmpTestPrint(msg);
+    } else {
+      Serial.print("CLS\r\n");
+      Serial.printf("TEXT 40,20,\"3\",0,1,1,\"%s\"\r\n", msg);
+      Serial.print("PRINT 1,1\r\n");
+    }
+    notifyStatus("ok", String("baud ") + b);
 
   } else if (cmd == "raw") {
     String r = doc["tspl"] | "";
@@ -1345,7 +1468,14 @@ void setup() {
   // UART0 / Serial = printer at 9600 baud (GPIO1 TX → MAX3232 → TSC printer)
   // Same as original JBCTAG firmware.  Debug text also flows here; printer
   // ignores non-TSPL lines.
-  Serial.begin(PRINTER_BAUD);
+  printerBaud = prefs.getULong("pbaud", PRINTER_BAUD);
+  Serial.begin(printerBaud);
+  for (int i = 0; i < LOGO_SLOTS; i++) {
+    char key[8]; snprintf(key, sizeof(key), "lgh%d", i);
+    logoHash[i] = prefs.getULong(key, 0);
+    snprintf(key, sizeof(key), "lgk%d", i);
+    logoKey[i] = prefs.getULong(key, 0);
+  }
 
   // Scale UART1 (GPIO16 RX)
   ScaleSerial.begin(SCALE_BAUD, SERIAL_8N1, SCALE_RX_PIN, -1);

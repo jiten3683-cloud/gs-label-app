@@ -253,6 +253,7 @@ class BleService extends ChangeNotifier {
     _device       = null;
     isConnected   = false;
     deviceAutoOn  = null;
+    bridgeLogoKeys = const [];   // the bridge may restart while away
     isReconnecting = false;
     lastStatus    = '';
     notifyListeners();
@@ -273,10 +274,23 @@ class BleService extends ChangeNotifier {
     } catch (_) {}
   }
 
+  /// Printer baud the bridge uses (sync 'pb'); 0 = firmware before 2026-12-12.
+  int bridgeBaud = 0;
+  /// Logo keys ('lk') the bridge has stored in the printer this power-on, by
+  /// slot. A logo whose key is listed is sent without its bitmap.
+  List<int> bridgeLogoKeys = const [];
+
   void _onStatus(List<int> data) {
     try {
       final j = jsonDecode(utf8.decode(data)) as Map<String, dynamic>;
       final st = j['status'];
+      List<int> keys(Object? v) =>
+          v is List ? v.map((e) => (e as num).toInt()).toList() : const [];
+      if (st == 'sync') {
+        bridgeBaud = (j['pb'] as num?)?.toInt() ?? 0;
+        bridgeLogoKeys = keys(j['lk']);
+      }
+      if (st == 'lk') { bridgeLogoKeys = keys(j['k']); return; }
       if (st == 'rec' || st == 'sync') {
         if (st == 'sync') deviceAutoOn = j['auto'] == 1;
         _deviceEvents.add(j);
@@ -308,11 +322,60 @@ class BleService extends ChangeNotifier {
   Future<void> sync(Map<String, dynamic> p) => _send({'cmd': 'sync', ...p});
   Future<void> zero()  => _send({'cmd': 'zero'});
   Future<void> feed([int mm = 5]) => _send({'cmd': 'feed', 'mm': mm});
+  /// Printer UART speed. [setPrinter]: the bridge first sends TSPL
+  /// "SET COM1" so printer and bridge change together; false = bridge only
+  /// (printer already set with its own tool). A test label follows.
+  Future<void> printerBaud(int baud, {required bool setPrinter}) =>
+      _send({'cmd': 'pbaud', 'b': baud, 'set': setPrinter ? 1 : 0});
 
   Future<bool> sendPrintJob(Map<String, dynamic> job) async {
     if (!isConnected || _command == null) return false;
-    await _send(_fixBitmaps(job));
+    await _send(_slimForBridge(_fixBitmaps(job)));
     return true;
+  }
+
+  /// FNV-1a (32 bit) — stable across app runs, unlike String.hashCode.
+  static int _fnv(String s) {
+    var h = 0x811C9DC5;
+    for (final c in utf8.encode(s)) { h ^= c; h = (h * 0x01000193) & 0xFFFFFFFF; }
+    return h == 0 ? 1 : h;
+  }
+
+  /// Leaves out of the BLE job the bitmaps the bridge does not need (firmware
+  /// from 2026-12-12, which reports 'pb'):
+  ///  * QRs with Tab/Enter ('qr': 1) — the bridge draws them from 'data';
+  ///  * logos it already stored in the printer ('lc' jobs): each logo gets
+  ///    'lk' (key of bitmap + dpi + direction) and its bitmap is dropped when
+  ///    the bridge reports that key for its slot.
+  /// The saved job (records, queue, reprint) keeps every bitmap.
+  Map<String, dynamic> _slimForBridge(Map<String, dynamic> job) {
+    if (bridgeBaud == 0) return job;
+    final els = job['elements'];
+    if (els is! List) return job;
+    final label = job['label'] is Map ? job['label'] as Map : const {};
+    final cache = job['lc'] == 1;
+    final copy = Map<String, dynamic>.from(job);
+    var slot = 0;
+    copy['elements'] = [
+      for (final e in els)
+        if (e is Map && e['type'] == 'logo') () {
+          final m = Map<String, dynamic>.from(e);
+          final bmp = m['bmp'];
+          if (m['qr'] == 1) {
+            m.remove('bmp');
+          } else if (cache) {
+            final s = slot++;
+            if (bmp is String && bmp.isNotEmpty) {
+              final key = _fnv('$bmp|${label['dpi']}|${label['dir']}');
+              m['lk'] = key;
+              if (s < bridgeLogoKeys.length && bridgeLogoKeys[s] == key) m.remove('bmp');
+            }
+          }
+          return m;
+        }()
+        else e,
+    ];
+    return copy;
   }
 
   /// Bitmaps (logos, and QRs holding Tab/Enter) are stored 1 = black, MSB

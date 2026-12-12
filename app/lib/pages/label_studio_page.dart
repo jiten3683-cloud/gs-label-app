@@ -256,6 +256,7 @@ class _LabelStudioState extends State<LabelStudioPage> {
       text: m['text'] as String? ?? '', font: m['font'] as String? ?? '3',
       xScale: m['xs'] as int? ?? 1, yScale: m['ys'] as int? ?? 1,
       rotation: m['rot'] as int? ?? 0, bold: m['bold'] as bool? ?? false,
+      editable: m['ed'] == true,
       data: m['data'] as String? ?? '',
       barcodeType: m['btype'] as String? ?? '128',
       barcodeHeight: m['bh'] as int? ?? 60, barcodeWidth: m['bw'] as int? ?? 120,
@@ -600,6 +601,7 @@ class _LabelEditorState extends State<_LabelEditorPage> {
       text: m['text'] as String? ?? '', font: m['font'] as String? ?? '3',
       xScale: m['xs'] as int? ?? 1, yScale: m['ys'] as int? ?? 1,
       rotation: m['rot'] as int? ?? 0, bold: m['bold'] as bool? ?? false,
+      editable: m['ed'] == true,
       data: m['data'] as String? ?? '',
       barcodeType: m['btype'] as String? ?? '128',
       barcodeHeight: m['bh'] as int? ?? 60, barcodeWidth: m['bw'] as int? ?? 120,
@@ -622,6 +624,7 @@ class _LabelEditorState extends State<_LabelEditorPage> {
     't': el.type.name, 'x': el.x, 'y': el.y,
     'text': el.text, 'font': el.font, 'xs': el.xScale, 'ys': el.yScale, 'rot': el.rotation,
     'bold': el.bold,
+    if (el.editable) 'ed': true,
     'data': el.data, 'btype': el.barcodeType, 'bh': el.barcodeHeight, 'bw': el.barcodeWidth,
     'dig': el.barcodeDigitsOnly,
     'bn': el.barcodeBarDots,
@@ -1321,9 +1324,14 @@ class _PropertiesSection extends StatefulWidget {
 class _PropertiesSectionState extends State<_PropertiesSection> {
   late TextEditingController _text, _pre, _suf, _data;
   late FocusNode _textFn, _preFn, _sufFn, _dataFn;
+  // Settings → "Edit lines before print": only then can a line be marked.
+  bool _editFeature = false;
 
   @override void initState() {
     super.initState();
+    context.read<DbService>().getSetting('edit_lines_before_print', def: '0').then((v) {
+      if (mounted) setState(() => _editFeature = v == '1');
+    });
     final el = widget.el;
     _text = TextEditingController(text: el.text);
     _pre  = TextEditingController(text: el.prefix);
@@ -1481,6 +1489,20 @@ class _PropertiesSectionState extends State<_PropertiesSection> {
               _tf('Content (use {variable} tokens)', _text, _textFn,
                   hint: '{product} {purity}'),
               const SizedBox(height: 6),
+              if (_editFeature || el.editable) ...[
+                SwitchListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  secondary: const Icon(Icons.edit_note),
+                  title: const Text('Edit before print', style: TextStyle(fontSize: 13)),
+                  subtitle: const Text('Shows this line on the Scale page so it can be '
+                      'changed for one item, or left as it is.',
+                      style: TextStyle(fontSize: 11)),
+                  value: el.editable,
+                  onChanged: (v) => setState(() { el.editable = v; _sync(); }),
+                ),
+                const SizedBox(height: 2),
+              ],
               Row(children: [
                 Expanded(child: _tf('Prefix', _pre, _preFn)),
                 const SizedBox(width: 8),

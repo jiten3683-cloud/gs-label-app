@@ -32,6 +32,9 @@ class DeviceLink extends ChangeNotifier {
 
   /// Serial and source ('btn' / 'auto') of the last label the device printed.
   String lastSerial = '';
+  /// Printer baud rate the bridge is using (from its sync reply; 0 = unknown,
+  /// e.g. firmware before 2026-12-12).
+  int bridgeBaud = 0;
   String lastSource = '';
 
   DeviceLink(this.db, this.ble) {
@@ -80,6 +83,7 @@ class DeviceLink extends ChangeNotifier {
     if (j['status'] == 'sync') {
       _syncMs = (j['ms'] as num?)?.toInt();
       _syncAt = DateTime.now();
+      bridgeBaud = (j['pb'] as num?)?.toInt() ?? 0;
       await db.raiseSerialCounter((j['sn'] as num?)?.toInt() ?? 0);
       notifyListeners();
     } else if (j['status'] == 'rec') {

@@ -161,6 +161,30 @@ Map<String, dynamic> qrBitmap(String s, String ecc, int cell) {
 int barcodePrintedWidth(String type, String data, int targetDots) =>
     barcodeNarrow(type, data, targetDots) * barcodeModules(type, data);
 
+/// Fills every placeholder that does NOT change between prints of the same
+/// item (product, shop, rate…). Live tokens — weights, amount, serial,
+/// date/time — are left as they are, because the ESP32 refills those on
+/// button/auto prints.
+String resolveStaticFields(String s, LabelContext ctx) => s
+    .replaceAll('{stone}',    ctx.stoneStr)
+    .replaceAll('{product}',  ctx.product)
+    .replaceAll('{purity}',   ctx.purity)
+    .replaceAll('{hsn}',      ctx.hsn)
+    .replaceAll('{category}', ctx.category)
+    .replaceAll('{code}',     ctx.code)
+    .replaceAll('{rate}',     ctx.rateStr)
+    .replaceAll('{shop}',     ctx.shopName)
+    .replaceAll('{company}',  ctx.companyName)
+    .replaceAll('{address}',  ctx.companyAddress)
+    .replaceAll('{phone}',    ctx.companyPhone)
+    .replaceAll('{gst}',      ctx.companyGst);
+
+/// What an editable text line shows on the Scale page: static fields filled
+/// in, live tokens ({net}, {serial}…) kept so they still print live, and
+/// {nl}/{tab} as spaces like on the label.
+String editableLineText(String text, LabelContext ctx) =>
+    resolveStaticFields(text, ctx).replaceAll('{nl}', ' ').replaceAll('{tab}', ' ');
+
 class LabelElement {
   ElType type;
   int x, y;
@@ -170,6 +194,9 @@ class LabelElement {
   int xScale, yScale;
   int rotation;
   bool bold;
+  /// Text line the operator may change on the Scale page just before printing
+  /// (Settings → "Edit lines before print"). Stored as 'ed' in the template.
+  bool editable;
 
   String data;
   String barcodeType;
@@ -206,7 +233,7 @@ class LabelElement {
   LabelElement({
     required this.type, this.x = 10, this.y = 10,
     this.text = '', this.font = '3', this.xScale = 1, this.yScale = 1,
-    this.rotation = 0, this.bold = false,
+    this.rotation = 0, this.bold = false, this.editable = false,
     this.data = '', this.barcodeType = '128', this.barcodeHeight = 60, this.barcodeWidth = 120,
     this.barcodeDigitsOnly = false,
     this.barcodeBarDots = 0,
@@ -242,19 +269,8 @@ class LabelElement {
         .replaceAll('{date}',     ctx.dateStr)
         .replaceAll('{time}',     ctx.timeStr);
     // keepLive leaves the live tokens in place (for 'tpl').
-    String resolve(String s, {bool keepLive = false}) => (keepLive ? s : live(s))
-        .replaceAll('{stone}',    ctx.stoneStr)
-        .replaceAll('{product}',  ctx.product)
-        .replaceAll('{purity}',   ctx.purity)
-        .replaceAll('{hsn}',      ctx.hsn)
-        .replaceAll('{category}', ctx.category)
-        .replaceAll('{code}',     ctx.code)
-        .replaceAll('{rate}',     ctx.rateStr)
-        .replaceAll('{shop}',     ctx.shopName)
-        .replaceAll('{company}',  ctx.companyName)
-        .replaceAll('{address}',  ctx.companyAddress)
-        .replaceAll('{phone}',    ctx.companyPhone)
-        .replaceAll('{gst}',      ctx.companyGst);
+    String resolve(String s, {bool keepLive = false}) =>
+        resolveStaticFields(keepLive ? s : live(s), ctx);
 
     // {nl}/{tab} only mean something inside a QR: there they become a real CR
     // and TAB byte, so a keyboard-mode scanner types each field on its own line

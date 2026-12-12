@@ -284,6 +284,26 @@ class DbService {
     templateVersion.value++;
   }
 
+  /// Marks which designer elements (by index) are "Edit before print" lines.
+  /// Leaves 'updated' alone so the template list keeps its order.
+  Future<void> setEditableLines(int id, Set<int> indexes) async {
+    final row = await getTemplate(id);
+    if (row == null) return;
+    final list = jsonDecode(row['json'] as String? ?? '[]');
+    if (list is! List) return;
+    var i = 0;
+    for (final m in list) {
+      if (m is Map) {
+        if (indexes.contains(i)) { m['ed'] = true; } else { m.remove('ed'); }
+      }
+      i++;
+    }
+    await _db.update('templates', {'json': jsonEncode(list)},
+        where: 'id=?', whereArgs: [id]);
+    templateVersion.value++;
+    _writeTemplateBackup();
+  }
+
   Future<List<Map<String, dynamic>>> listTemplates() =>
       _db.query('templates', orderBy: 'updated DESC');
 

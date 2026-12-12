@@ -37,6 +37,9 @@ class _SettingsPageState extends State<SettingsPage> {
   String _printerType     = 'tspl'; // 'tspl' (TSC/Gainscha label) or 'lmp' (ESC/POS thermal)
   bool   _extraZero       = false; // pad one extra trailing zero on weights
   bool   _alignUnits      = true;  // right-align weights so units line up
+  bool   _editLines       = false; // edit marked label lines before printing
+  bool   _logoCache       = true;  // keep logos in the printer (job 'lc')
+  static const _bauds     = [9600, 19200, 38400, 57600, 115200];
   bool   _autoPrint       = false; // ESP32 prints by itself on stable weight
   final _autoMinCtrl      = TextEditingController(text: '0.050');
   bool   _loading         = true;
@@ -81,10 +84,79 @@ class _SettingsPageState extends State<SettingsPage> {
     _printerType           = s['printer_type'] == 'lmp' ? 'lmp' : 'tspl';
     _extraZero             = (s['weight_extra_zero'] ?? '0') == '1';
     _alignUnits            = (s['weight_align_units'] ?? '1') == '1';
+    _editLines             = (s['edit_lines_before_print'] ?? '0') == '1';
+    _logoCache             = (s['logo_cache'] ?? '1') == '1';
     _autoPrint             = (s['auto_print'] ?? '0') == '1';
     _autoMinCtrl.text      = s['auto_min_wt'] ?? '0.050';
     if (!_units.contains(_defaultUnit)) _defaultUnit = 'g';
     setState(() => _loading = false);
+  }
+
+  // ── Printer baud rate ────────────────────────────────────────────────────
+  // The bridge sends labels to the printer over RS-232. At 9600 baud a logo
+  // + QR at 300 dpi takes ~5 s; 115200 makes it ~12x faster.
+  Widget _printerBaudTile() {
+    final link = context.watch<DeviceLink>();
+    final ble  = context.watch<BleService>();
+    final cur  = link.bridgeBaud;
+    return ListTile(
+      contentPadding: EdgeInsets.zero,
+      leading: const Icon(Icons.speed),
+      title: const Text('Printer Baud Rate'),
+      subtitle: Text(!ble.isConnected
+          ? 'Connect the bridge to change it'
+          : cur == 0
+              ? 'Bridge firmware too old — update firmware first'
+              : 'Now $cur. Higher = labels print sooner (115200 is fastest).'),
+      trailing: DropdownButton<int>(
+        value: _bauds.contains(cur) ? cur : null,
+        hint: const Text('—'),
+        items: _bauds.map((b) => DropdownMenuItem(value: b, child: Text('$b'))).toList(),
+        onChanged: (!ble.isConnected || cur == 0) ? null : (b) {
+          if (b != null && b != cur) _changeBaud(b);
+        },
+      ),
+    );
+  }
+
+  Future<void> _changeBaud(int baud) async {
+    final ble  = context.read<BleService>();
+    final link = context.read<DeviceLink>();
+    final choice = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Change printer speed to $baud?'),
+        content: const Text(
+            'Printer + bridge: the bridge tells the printer the new speed, then '
+            'switches itself. A test label "BAUD … OK" prints.\n\n'
+            'If no test label comes out: switch the printer off and on, then '
+            'choose the same speed again with "Bridge only". If it still does '
+            'not print, choose 9600 with "Bridge only" to go back.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('CANCEL')),
+          TextButton(onPressed: () => Navigator.pop(ctx, 'bridge'),
+              child: const Text('BRIDGE ONLY')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, 'both'),
+              child: const Text('PRINTER + BRIDGE')),
+        ],
+      ),
+    );
+    if (choice == null || !mounted) return;
+    try {
+      await ble.printerBaud(baud, setPrinter: choice == 'both');
+      await Future.delayed(const Duration(milliseconds: 1500));
+      await link.sync();   // reply carries the bridge's new speed
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Failed: $e')));
+      }
+      return;
+    }
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          duration: const Duration(seconds: 6),
+          content: Text('Speed $baud sent — a test label should print now.')));
+    }
   }
 
   Future<void> _confirmResetSerial(DbService db) async {
@@ -145,11 +217,16 @@ class _SettingsPageState extends State<SettingsPage> {
       'printer_type':    _printerType,
       'weight_extra_zero': _extraZero ? '1' : '0',
       'weight_align_units': _alignUnits ? '1' : '0',
+      'edit_lines_before_print': _editLines ? '1' : '0',
+      'logo_cache': _logoCache ? '1' : '0',
       'auto_print':  _autoPrint ? '1' : '0',
       'auto_min_wt': ((double.tryParse(_autoMinCtrl.text) ?? 0) > 0
           ? _autoMinCtrl.text.trim() : '0.050'),
     };
     for (final e in entries.entries) await db.setSetting(e.key, e.value);
+    // The Scale page re-reads its label settings (edit-before-print lines)
+    // whenever templates change.
+    db.templateVersion.value++;
     // Auto print runs on the ESP32 — push the change now if connected,
     // otherwise it goes out on the next connect.
     if (mounted) await context.read<DeviceLink>().sync();
@@ -243,6 +320,23 @@ class _SettingsPageState extends State<SettingsPage> {
                       ? 'On — "g" sits in the same column on every weight line'
                       : 'Off — each weight is printed at its own length'),
                 ),
+                SwitchListTile(
+                  value: _editLines,
+                  // Saved straight away — no need to press Save Settings.
+                  onChanged: (v) async {
+                    setState(() => _editLines = v);
+                    final db = context.read<DbService>();
+                    await db.setSetting('edit_lines_before_print', v ? '1' : '0');
+                    db.templateVersion.value++;   // Scale page re-reads it
+                  },
+                  contentPadding: EdgeInsets.zero,
+                  secondary: const Icon(Icons.edit_note),
+                  title: const Text('Edit Lines Before Print'),
+                  subtitle: Text(_editLines
+                      ? 'On — on the Scale page tap "Choose lines" above PRINT '
+                        'and tick the lines you want to change before printing.'
+                      : 'Off — labels print exactly as designed'),
+                ),
                 const SizedBox(height: 12),
                 Row(children: [
                   Expanded(child: _field(_gapCtrl, 'Label Gap (mm)',
@@ -305,6 +399,19 @@ class _SettingsPageState extends State<SettingsPage> {
                     DropdownMenuItem(value: 'lmp',  child: Text('LMP thermal (ESC/POS)')),
                   ],
                   onChanged: (v) => setState(() => _printerType = v ?? 'tspl'),
+                ),
+                const SizedBox(height: 12),
+                _printerBaudTile(),
+                SwitchListTile(
+                  value: _logoCache,
+                  onChanged: (v) => setState(() => _logoCache = v),
+                  contentPadding: EdgeInsets.zero,
+                  secondary: const Icon(Icons.save_alt),
+                  title: const Text('Keep Logo in Printer (faster)'),
+                  subtitle: Text(_logoCache
+                      ? 'On — the logo is sent to the printer once; after that '
+                        'each label only names it. Turn off if the logo goes missing.'
+                      : 'Off — the whole logo picture is sent with every label (slow)'),
                 ),
               ]),
               const SizedBox(height: 16),
